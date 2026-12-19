@@ -432,6 +432,39 @@ pub fn compile_dsl(
                         &mut bounds,
                     )?;
                 }
+                "glaze" | "air" => {
+                    emit_glaze_stroke(
+                        args,
+                        &state,
+                        space,
+                        line_no,
+                        &mut salt,
+                        &mut strokes,
+                        &mut bounds,
+                    )?;
+                }
+                "blob" | "shape" => {
+                    emit_blob_fill(
+                        args,
+                        &state,
+                        space,
+                        line_no,
+                        &mut salt,
+                        &mut strokes,
+                        &mut bounds,
+                    )?;
+                }
+                "hatch" | "shade" => {
+                    emit_hatch_fill(
+                        args,
+                        &state,
+                        space,
+                        line_no,
+                        &mut salt,
+                        &mut strokes,
+                        &mut bounds,
+                    )?;
+                }
                 other => {
                     return Err(Error::Dsl {
                         line: line_no,
@@ -686,9 +719,9 @@ fn synthesize_grid_stroke(
     };
     let taper = if constant_pressure {
         TaperEnvelope {
-            start_fraction: 0.08,
-            end_fraction: 0.08,
-            min_scale: state.taper.max(0.70),
+            start_fraction: 0.04,
+            end_fraction: 0.04,
+            min_scale: state.taper.max(0.92),
             power: 1.0,
         }
     } else {
@@ -788,21 +821,27 @@ fn emit_gradient_fill(
     let rad = angle_deg.to_radians();
     let tilt = rad.sin() * (rect_w * 0.12);
 
+    let pad_x = (brush_w * 0.25).min(rect_w * 0.08);
+    let gx0 = (x0 - pad_x).max(0.0);
+    let gx1 = (x1 + pad_x).min(GRID_WIDTH);
+    let span_x = (gx1 - gx0).max(1.0);
+
     for i in 0..rows {
         let t = i as f32 / (rows - 1) as f32;
         let y_base = y0 + rect_h * t;
-        let segs = ((rect_w / 140.0).ceil() as usize).clamp(3, 12);
+        let segs = ((span_x / 140.0).ceil() as usize).clamp(3, 12);
         let mut row_pts = Vec::with_capacity(segs + 1);
         for s in 0..=segs {
             let u = s as f32 / segs as f32;
-            let gx = x0 + rect_w * u;
+            let gx = gx0 + span_x * u;
             let gy =
-                (y_base + (u - 0.5) * tilt + (rng.next_f32() - 0.5) * brush_w * 0.08).clamp(y0, y1);
+                (y_base + (u - 0.5) * tilt + (rng.next_f32() - 0.5) * brush_w * 0.06).clamp(y0, y1);
             row_pts.push((gx, gy));
         }
         let mut stroke_state = local.clone();
-        stroke_state.color = mix_color(c1, c2, t, (rng.next_f32() - 0.5) * 6.0);
-        stroke_state.width = brush_w * (0.94 + rng.next_f32() * 0.12);
+        stroke_state.color = mix_color(c1, c2, t, (rng.next_f32() - 0.5) * 5.0);
+        stroke_state.width = brush_w * (0.96 + rng.next_f32() * 0.08);
+        stroke_state.taper = 1.0;
         let built =
             synthesize_grid_stroke(&row_pts, true, &stroke_state, space, true, salt, bounds)?;
         out.push(LayeredStroke {
@@ -916,24 +955,28 @@ fn emit_oval_fill(
         }
     }
 
-    // Pass 2: Soft perimeter contour stroke only for crisp forms (`soft < 0.5`).
-    if soft < 0.5 {
-        let rim_steps = 28usize;
-        let mut rim_pts = Vec::with_capacity(rim_steps + 1);
-        for i in 0..=rim_steps {
-            let a = (i as f32 / rim_steps as f32) * 2.0 * PI;
-            rim_pts.push(to_world(a.cos() * rx * 0.96, a.sin() * ry * 0.96));
-        }
-        let mut rim_state = local.clone();
-        rim_state.color = mix_color(c_outer, c_inner, 0.15, 0.0);
-        rim_state.width = (brush_w * 0.72).max(2.5);
-        let rim_stroke =
-            synthesize_grid_stroke(&rim_pts, false, &rim_state, space, true, salt, bounds)?;
-        out.push(LayeredStroke {
-            layer: local.layer,
-            stroke: rim_stroke,
-        });
+    // Pass 2: Smooth perimeter edge blend (crisp opaque contour when `soft < 0.5`,
+    // whisper-soft low-pressure feathered blend when `soft >= 0.5` to eliminate serrated notches).
+    let rim_steps = 32usize;
+    let mut rim_pts = Vec::with_capacity(rim_steps + 1);
+    for i in 0..=rim_steps {
+        let a = (i as f32 / rim_steps as f32) * 2.0 * PI;
+        rim_pts.push(to_world(a.cos() * rx * 0.96, a.sin() * ry * 0.96));
     }
+    let mut rim_state = local.clone();
+    rim_state.color = mix_color(c_outer, c_inner, if soft < 0.5 { 0.15 } else { 0.22 }, 0.0);
+    rim_state.width = (brush_w * 0.78).max(2.5);
+    rim_state.pressure = if soft < 0.5 {
+        local.pressure
+    } else {
+        (local.pressure * 0.42).clamp(0.18, 0.55)
+    };
+    let rim_stroke =
+        synthesize_grid_stroke(&rim_pts, false, &rim_state, space, true, salt, bounds)?;
+    out.push(LayeredStroke {
+        layer: local.layer,
+        stroke: rim_stroke,
+    });
     Ok(())
 }
 
@@ -1045,5 +1088,302 @@ fn emit_poly_fill(
         layer: local.layer,
         stroke: rim_stroke,
     });
+    Ok(())
+}
+
+/// Multi-pass coaxial Gaussian-feathered soft brush (`glaze [overrides] x1,y1 x2,y2 [...]`).
+///
+/// Emits three concentric passes from wide whisper-light halo to soft core so hard-edged nibs
+/// blend with smooth sfumato falloff instead of stepped bands.
+fn emit_glaze_stroke(
+    args: &[&str],
+    base_state: &BrushState,
+    space: GridSpace,
+    line_no: usize,
+    salt: &mut u64,
+    out: &mut Vec<LayeredStroke>,
+    bounds: &mut Option<GridBounds>,
+) -> Result<()> {
+    let mut local = base_state.clone();
+    let mut pts = Vec::new();
+    for &tok in args {
+        if let Some(p) = try_parse_point(tok) {
+            pts.push(p);
+        } else {
+            apply_brush_tokens(&[tok], &mut local, line_no)?;
+        }
+    }
+    if pts.len() < 2 {
+        return Err(Error::Dsl {
+            line: line_no,
+            message: "glaze requires at least two x,y points".to_string(),
+        });
+    }
+
+    // Three coaxial passes: wide whisper halo -> mid glaze -> concentrated core.
+    let passes: [(f32, f32); 3] = [(1.60, 0.28), (1.10, 0.56), (0.60, 0.90)];
+    for (w_mult, p_mult) in passes {
+        let mut pass_state = local.clone();
+        pass_state.width = (local.width * w_mult).clamp(1.2, 260.0);
+        pass_state.pressure = (local.pressure * p_mult).clamp(0.10, 0.96);
+        pass_state.taper = local.taper.min(0.18);
+        let built = synthesize_grid_stroke(&pts, true, &pass_state, space, false, salt, bounds)?;
+        out.push(LayeredStroke {
+            layer: local.layer.clone(),
+            stroke: built,
+        });
+    }
+    Ok(())
+}
+
+/// Smooth closed Catmull-Rom organic shape fill with optional crisp ink outline
+/// (`blob [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>] [outline=#hex] [ow=<n>]`).
+fn emit_blob_fill(
+    args: &[&str],
+    base_state: &BrushState,
+    space: GridSpace,
+    line_no: usize,
+    salt: &mut u64,
+    out: &mut Vec<LayeredStroke>,
+    bounds: &mut Option<GridBounds>,
+) -> Result<()> {
+    let mut local = base_state.clone();
+    let mut ctrl = Vec::new();
+    let mut colors = Vec::new();
+    let mut angle_deg = 0.0_f32;
+    let mut outline_color: Option<InkColor> = None;
+    let mut outline_width: Option<f32> = None;
+
+    for &tok in args {
+        if let Some(val) = tok
+            .strip_prefix("angle=")
+            .or_else(|| tok.strip_prefix("a="))
+        {
+            angle_deg = parse_f32(val, line_no, "angle")?;
+        } else if let Some(val) = tok
+            .strip_prefix("outline=")
+            .or_else(|| tok.strip_prefix("o="))
+        {
+            outline_color = Some(if val.starts_with('#') {
+                parse_hex_color(val, line_no)?
+            } else if let Some(named) = parse_named_color(val) {
+                InkColor::Named(named)
+            } else {
+                return Err(Error::Dsl {
+                    line: line_no,
+                    message: format!("invalid outline color '{val}'"),
+                });
+            });
+        } else if let Some(val) = tok.strip_prefix("ow=") {
+            outline_width = Some(parse_f32(val, line_no, "ow")?.clamp(1.0, 40.0));
+        } else if let Some(p) = try_parse_point(tok) {
+            ctrl.push(p);
+        } else if tok.starts_with('#') {
+            colors.push(parse_hex_color(tok, line_no)?);
+        } else {
+            apply_brush_tokens(&[tok], &mut local, line_no)?;
+        }
+    }
+
+    if ctrl.len() < 3 {
+        return Err(Error::Dsl {
+            line: line_no,
+            message: "blob requires at least 3 x,y control points".to_string(),
+        });
+    }
+
+    let ctrl_vec2: Vec<Vec2> = ctrl.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let sampled = sample_catmull_rom(&ctrl_vec2, true, 0.5, 10.0)?;
+    let smooth_verts: Vec<(f32, f32)> = sampled.into_iter().map(|v| (v.x, v.y)).collect();
+
+    let c1 = colors
+        .first()
+        .copied()
+        .map(color_to_rgb)
+        .unwrap_or_else(|| color_to_rgb(local.color));
+    let c2 = colors.get(1).copied().map(color_to_rgb).unwrap_or(c1);
+
+    let rad = angle_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    let rot_verts: Vec<(f32, f32)> = smooth_verts
+        .iter()
+        .map(|&(x, y)| (x * cos_a + y * sin_a, -x * sin_a + y * cos_a))
+        .collect();
+    let min_ry = rot_verts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let max_ry = rot_verts
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let span_y = (max_ry - min_ry).max(1.0);
+    let brush_w = local.width.max(3.5);
+    let step = (brush_w * 0.44).max(2.0);
+    let rows = ((span_y / step).ceil() as usize + 1).clamp(2, 160);
+    let mut rng = SeededRng::new(next_salt(salt));
+
+    for i in 0..rows {
+        let t = i as f32 / (rows - 1) as f32;
+        let scan_y = min_ry + span_y * t;
+        let mut xs = Vec::new();
+        for idx in 0..rot_verts.len() {
+            let (x0, y0) = rot_verts[idx];
+            let (x1, y1) = rot_verts[(idx + 1) % rot_verts.len()];
+            if (y0 <= scan_y && y1 > scan_y) || (y1 <= scan_y && y0 > scan_y) {
+                let frac = (scan_y - y0) / (y1 - y0);
+                xs.push(x0 + frac * (x1 - x0));
+            }
+        }
+        xs.sort_by(f32::total_cmp);
+        for &[rx0, rx1] in xs.as_chunks::<2>().0 {
+            if rx1 - rx0 < 0.8 {
+                continue;
+            }
+            let rmid = 0.5 * (rx0 + rx1);
+            let to_orig = |rx: f32, ry: f32| (rx * cos_a - ry * sin_a, rx * sin_a + ry * cos_a);
+            let row_pts = vec![
+                to_orig(rx0, scan_y),
+                to_orig(rmid, scan_y + (rng.next_f32() - 0.5) * brush_w * 0.04),
+                to_orig(rx1, scan_y),
+            ];
+            let mut stroke_state = local.clone();
+            stroke_state.color = mix_color(c1, c2, t, (rng.next_f32() - 0.5) * 4.0);
+            stroke_state.width = brush_w * (0.95 + rng.next_f32() * 0.10);
+            let built =
+                synthesize_grid_stroke(&row_pts, true, &stroke_state, space, true, salt, bounds)?;
+            out.push(LayeredStroke {
+                layer: local.layer.clone(),
+                stroke: built,
+            });
+        }
+    }
+
+    let mut closed = smooth_verts;
+    if let Some(&first) = closed.first() {
+        closed.push(first);
+    }
+    if let Some(oc) = outline_color {
+        let mut ink_state = local.clone();
+        ink_state.tool = BrushTool::Calligraphy;
+        ink_state.color = oc;
+        ink_state.width = outline_width.unwrap_or(5.0);
+        ink_state.pressure = 0.94;
+        ink_state.taper = 0.75;
+        let rim_stroke =
+            synthesize_grid_stroke(&closed, false, &ink_state, space, true, salt, bounds)?;
+        out.push(LayeredStroke {
+            layer: local.layer,
+            stroke: rim_stroke,
+        });
+    } else {
+        let mut rim = local.clone();
+        rim.color = mix_color(c1, c2, 0.5, 0.0);
+        rim.width = (brush_w * 0.68).max(2.5);
+        let rim_stroke = synthesize_grid_stroke(&closed, false, &rim, space, true, salt, bounds)?;
+        out.push(LayeredStroke {
+            layer: local.layer,
+            stroke: rim_stroke,
+        });
+    }
+    Ok(())
+}
+
+/// Clipped directional or cross-hatched graphite/charcoal/ink tonal fill
+/// (`hatch [overrides] x1,y1 x2,y2 x3,y3 ... [spacing=<n>] [angle=<deg>] [cross=<deg>]`).
+fn emit_hatch_fill(
+    args: &[&str],
+    base_state: &BrushState,
+    space: GridSpace,
+    line_no: usize,
+    salt: &mut u64,
+    out: &mut Vec<LayeredStroke>,
+    bounds: &mut Option<GridBounds>,
+) -> Result<()> {
+    let mut local = base_state.clone();
+    let mut verts = Vec::new();
+    let mut angle_deg = -35.0_f32;
+    let mut cross_deg: Option<f32> = None;
+    let mut spacing: Option<f32> = None;
+
+    for &tok in args {
+        if let Some(val) = tok
+            .strip_prefix("angle=")
+            .or_else(|| tok.strip_prefix("a="))
+        {
+            angle_deg = parse_f32(val, line_no, "angle")?;
+        } else if let Some(val) = tok.strip_prefix("cross=") {
+            cross_deg = Some(parse_f32(val, line_no, "cross")?);
+        } else if let Some(val) = tok
+            .strip_prefix("spacing=")
+            .or_else(|| tok.strip_prefix("sp="))
+        {
+            spacing = Some(parse_f32(val, line_no, "spacing")?.clamp(2.0, 120.0));
+        } else if let Some(p) = try_parse_point(tok) {
+            verts.push(p);
+        } else {
+            apply_brush_tokens(&[tok], &mut local, line_no)?;
+        }
+    }
+
+    if verts.len() < 3 {
+        return Err(Error::Dsl {
+            line: line_no,
+            message: "hatch requires at least 3 x,y vertices".to_string(),
+        });
+    }
+
+    let step = spacing.unwrap_or((local.width * 1.35).clamp(4.0, 32.0));
+    let mut angles = vec![angle_deg];
+    if let Some(c) = cross_deg {
+        angles.push(c);
+    }
+    let mut rng = SeededRng::new(next_salt(salt));
+
+    for ang in angles {
+        let rad = ang.to_radians();
+        let (cos_a, sin_a) = (rad.cos(), rad.sin());
+        let rot_verts: Vec<(f32, f32)> = verts
+            .iter()
+            .map(|&(x, y)| (x * cos_a + y * sin_a, -x * sin_a + y * cos_a))
+            .collect();
+        let min_ry = rot_verts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let max_ry = rot_verts
+            .iter()
+            .map(|p| p.1)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let span_y = (max_ry - min_ry).max(1.0);
+        let rows = ((span_y / step).ceil() as usize + 1).clamp(2, 180);
+
+        for i in 0..rows {
+            let t = i as f32 / (rows - 1) as f32;
+            let scan_y = min_ry + span_y * t + (rng.next_f32() - 0.5) * step * 0.22;
+            let mut xs = Vec::new();
+            for idx in 0..rot_verts.len() {
+                let (x0, y0) = rot_verts[idx];
+                let (x1, y1) = rot_verts[(idx + 1) % rot_verts.len()];
+                if (y0 <= scan_y && y1 > scan_y) || (y1 <= scan_y && y0 > scan_y) {
+                    let frac = (scan_y - y0) / (y1 - y0);
+                    xs.push(x0 + frac * (x1 - x0));
+                }
+            }
+            xs.sort_by(f32::total_cmp);
+            for &[rx0, rx1] in xs.as_chunks::<2>().0 {
+                if rx1 - rx0 < 1.5 {
+                    continue;
+                }
+                let rmid = 0.5 * (rx0 + rx1);
+                let to_orig = |rx: f32, ry: f32| (rx * cos_a - ry * sin_a, rx * sin_a + ry * cos_a);
+                let arch = (rng.next_f32() - 0.5) * step * 0.35;
+                let pts = vec![
+                    to_orig(rx0, scan_y),
+                    to_orig(rmid, scan_y + arch),
+                    to_orig(rx1, scan_y),
+                ];
+                let built = synthesize_grid_stroke(&pts, true, &local, space, false, salt, bounds)?;
+                out.push(LayeredStroke {
+                    layer: local.layer.clone(),
+                    stroke: built,
+                });
+            }
+        }
+    }
     Ok(())
 }

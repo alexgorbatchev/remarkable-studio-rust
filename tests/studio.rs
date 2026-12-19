@@ -24,6 +24,11 @@ fn dsl_compiles_all_primitives_inline_overrides_and_errors() {
         oval 500,320 120,160 #7a4f25 #e6c278 rot=-6 soft=0.8
         oval 220,320 40,40 #7a4f25 #e6c278 soft=0.2
         poly 100,600 900,600 900,1100 100,1100 #2a1e20 #161014 angle=12
+        glaze #e2bc70 w=24 p=0.45 380,250 460,235 540,255
+        blob w=14 350,600 450,560 550,600 520,720 380,720 #e8c040 #c89020 outline=#181818 ow=5
+        blob w=14 200,600 260,570 300,640 240,690 #80b0d0 outline=black
+        blob w=14 600,600 660,570 700,640 640,690 #d08080
+        hatch pencil black w=4 p=0.65 150,750 350,750 350,900 150,900 spacing=12 angle=-35 cross=35
         layer detail
         s calligraphy #3c2010 w=6 t=0.15 p=0.95 400,260 450,245 500,262
         l fineliner red w=3 420,280 480,280
@@ -77,6 +82,10 @@ fn dsl_compiles_all_primitives_inline_overrides_and_errors() {
         "oval 10,10",
         "oval 10,10 0,0",
         "poly 10,10 20,20",
+        "glaze 10,10",
+        "blob 10,10 20,20",
+        "blob 10,10 20,20 30,40 outline=notacolor",
+        "hatch 10,10 20,20",
     ] {
         assert!(
             compile_dsl(bad, space, &init, 1).is_err(),

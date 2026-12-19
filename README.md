@@ -68,9 +68,12 @@ Commands are separated by newlines or `;`. Lines starting with `# ` or text afte
 | `l` / `line` | `l [overrides] x1,y1 x2,y2 [...]` | Crisp straight polyline stroke. |
 | `dot` / `dab` | `dot [overrides] x,y [r=<n>]` | Short expressive dab (pupils, catchlights, stars). |
 | `arc` | `arc [overrides] cx,cy r start_deg,end_deg` | Circular arc stroke. |
+| `glaze` / `air` | `glaze [overrides] x1,y1 x2,y2 [...]` | 3-pass coaxial Gaussian-feathered soft brush for smooth sfumato blending. |
 | `grad` / `wash` | `grad [overrides] x1,y1 x2,y2 #c1 #c2 [angle=<deg>] [rows=<n>]` | Seamless multi-stroke painterly gradient wash. |
 | `oval` / `sfumato` | `oval [overrides] cx,cy rx,ry [#outer] [#inner] [rot=<deg>] [soft=<0..1>]` | Seamless 3D-lit feathered painterly oval form. |
 | `poly` / `fill` | `poly [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>]` | Seamless painterly polygon fill (solid or 2-color gradient). |
+| `blob` / `shape` | `blob [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>] [outline=#hex] [ow=<n>]` | Smooth closed Catmull-Rom organic shape fill with optional crisp calligraphy ink outline. |
+| `hatch` / `shade` | `hatch [overrides] x1,y1 x2,y2 x3,y3 ... [spacing=<n>] [angle=<deg>] [cross=<deg>]` | Clipped directional or cross-hatched graphite/charcoal/ink tonal shading. |
 | `undo` / `redo` | `undo [n]` / `redo [n]` | Rolls back or re-applies `n` revisions. |
 
 Supported tools: `paintbrush` (`brush`/`pb`), `calligraphy` (`cal`), `pencil` (`pen`), `mechanical-pencil` (`mech`), `fineliner` (`fine`), `ballpoint` (`ball`), `marker`, `highlighter` (`hi`), `shader` (`sh`), `eraser` (`er`).

@@ -287,7 +287,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "studio_paint",
-            "description": "Execute compact painting DSL strokes (0..1000 top-left grid: use, layer, s, l, dot, arc, oval, grad, poly) on the live native reMarkable canvas. Returns a 1-line receipt by default; set view='auto'|'full'|'crop:x,y,w,h' to attach a compact PNG.",
+            "description": "Execute compact painting DSL strokes (0..1000 top-left grid: use, layer, s, l, dot, arc, glaze, oval, grad, poly, blob, hatch) on the live native reMarkable canvas. Returns a 1-line receipt by default; set view='auto'|'full'|'crop:x,y,w,h' to attach a compact PNG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
