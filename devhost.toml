@@ -1,0 +1,11 @@
+name = "remarkable-studio"
+
+[services.studio]
+command = "./target/release/remarkable-studio --session \"${REMARKABLE_STUDIO_SESSION:-.remarkable-studio}\" serve --port {{ services.studio.port }} --title \"${REMARKABLE_STUDIO_TITLE:-Remarkable Studio}\""
+host = "remarkable-studio"
+port = "auto"
+primary = true
+health.http = "/api/status"
+
+[devtools]
+idleTimeout = "0s"

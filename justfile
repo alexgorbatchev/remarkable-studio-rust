@@ -11,6 +11,11 @@ setup:
 run *args:
     cargo run -- serve {{ args }}
 
+# Launch the live studio behind devhost (forwards flags like --detach or --local)
+live *args:
+    cargo build --release --locked
+    devhost start {{ args }}
+
 # Run any CLI subcommand
 cli *args:
     cargo run -- {{ args }}
