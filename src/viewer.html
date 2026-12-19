@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>reMarkable Studio — Live Native Ink Canvas</title>
+<style>
+  :root {
+    --bg: #111317;
+    --panel: #191c22;
+    --border: #2a2f3a;
+    --fg: #e7eaf0;
+    --muted: #8b93a6;
+    --accent: #5fa8d3;
+    --live: #3dd68c;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    height: 100vh;
+    display: grid;
+    grid-template-rows: 48px 1fr 78px;
+    grid-template-columns: 1fr 270px;
+    overflow: hidden;
+  }
+  header {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--live); box-shadow: 0 0 8px var(--live); }
+  .dot.offline { background: #e05d5d; box-shadow: none; }
+  .meta { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); display: flex; gap: 14px; align-items: center; }
+  .actions { display: flex; gap: 8px; }
+  button, a.btn {
+    background: #232833;
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  button:hover, a.btn:hover { border-color: var(--accent); }
+  button.active { background: #1e3447; border-color: var(--accent); color: #bfe2f7; }
+  main {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    overflow: hidden;
+  }
+  .stage {
+    position: relative;
+    max-height: 100%;
+    max-width: 100%;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+    border-radius: 6px;
+    overflow: hidden;
+    background: #f7f5f0;
+  }
+  #canvasImg {
+    display: block;
+    max-height: calc(100vh - 160px);
+    max-width: calc(100vw - 310px);
+    width: auto;
+    height: auto;
+    user-select: none;
+    cursor: crosshair;
+  }
+  .hud {
+    position: absolute;
+    bottom: 10px;
+    left: 10px;
+    background: rgba(17, 19, 23, 0.85);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.3); }
+  aside {
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+  }
+  h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px; }
+  .layer-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: #14171c;
+    border: 1px solid var(--border);
+    margin-bottom: 5px;
+    font-size: 12px;
+  }
+  .layer-row.active { border-color: var(--accent); }
+  .dsl-log {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    background: #101216;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px;
+    color: #c8d1e0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 280px;
+    overflow-y: auto;
+  }
+  footer {
+    grid-column: 1 / -1;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    padding: 10px 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  input[type="range"] { flex: 1; accent-color: var(--accent); }
+  .rev-label { font-family: ui-monospace, monospace; font-size: 12px; min-width: 110px; color: var(--muted); }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span id="liveDot" class="dot"></span>
+      <span id="title">reMarkable Studio</span>
+    </div>
+    <div class="meta">
+      <span id="stats">rev 0 · 0 strokes</span>
+      <span id="profileLabel">paper-pro</span>
+    </div>
+    <div class="actions">
+      <button id="gridBtn" type="button">Grid 0..1000</button>
+      <a class="btn" href="/api/export.rm" download="painting.rm">Export .rm</a>
+      <a class="btn" id="pngLink" href="/api/render.png?max_dim=1200" download="painting.png">Export PNG</a>
+    </div>
+  </header>
+
+  <main>
+    <div class="stage">
+      <img id="canvasImg" alt="Live reMarkable ink canvas" />
+      <div class="hud">
+        <span class="swatch" id="hoverSwatch"></span>
+        <span id="hoverCoords">x=0 y=0</span>
+      </div>
+    </div>
+  </main>
+
+  <aside>
+    <div>
+      <h3>Layers</h3>
+      <div id="layersList"></div>
+    </div>
+    <div>
+      <h3>Latest Batch DSL</h3>
+      <div id="dslBox" class="dsl-log">(blank canvas)</div>
+    </div>
+  </aside>
+
+  <footer>
+    <button id="playBtn" type="button">Play Timelapse</button>
+    <button id="speedBtn" type="button">2x</button>
+    <input id="scrubber" type="range" min="0" max="0" value="0" />
+    <span id="revLabel" class="rev-label">rev 0 / 0</span>
+  </footer>
+
+<script>
+(() => {
+  const img = document.getElementById("canvasImg");
+  const stats = document.getElementById("stats");
+  const titleEl = document.getElementById("title");
+  const profileEl = document.getElementById("profileLabel");
+  const layersEl = document.getElementById("layersList");
+  const dslBox = document.getElementById("dslBox");
+  const scrubber = document.getElementById("scrubber");
+  const revLabel = document.getElementById("revLabel");
+  const gridBtn = document.getElementById("gridBtn");
+  const playBtn = document.getElementById("playBtn");
+  const speedBtn = document.getElementById("speedBtn");
+  const liveDot = document.getElementById("liveDot");
+  const hoverCoords = document.getElementById("hoverCoords");
+  const hoverSwatch = document.getElementById("hoverSwatch");
+
+  let showGrid = false;
+  let maxRev = 0;
+  let currentRev = 0;
+  let gridH = 1333.3;
+  let playing = false;
+  let speedMs = 450;
+  const speeds = [[900, "1x"], [450, "2x"], [200, "4x"], [90, "8x"]];
+  let speedIdx = 1;
+  let playTimer = null;
+  let historyCache = [];
+
+  function loadFrame(rev) {
+    currentRev = rev;
+    scrubber.value = String(rev);
+    revLabel.textContent = `rev ${rev} / ${maxRev}`;
+    const q = new URLSearchParams({
+      rev: String(rev),
+      max_dim: "960",
+      grid: showGrid ? "true" : "false",
+      t: String(Date.now()),
+    });
+    img.src = `/api/render.png?${q.toString()}`;
+    const rec = historyCache.find(h => h.rev === rev);
+    if (rec && rec.dsl) dslBox.textContent = rec.dsl;
+    else if (rev === 0) dslBox.textContent = "(blank canvas)";
+  }
+
+  async function refreshStatus(followLive = true) {
+    const [st, hist] = await Promise.all([
+      fetch("/api/status").then(r => r.json()),
+      fetch("/api/history").then(r => r.json()),
+    ]);
+    historyCache = hist;
+    titleEl.textContent = st.title || "reMarkable Studio";
+    profileEl.textContent = `${st.profile} · ${st.orientation}`;
+    gridH = st.grid_height || 1333.3;
+    const kb = (st.estimated_bytes / 1024).toFixed(1);
+    stats.textContent = `rev ${st.rev} · ${st.total_strokes} strokes · ${st.total_points} pts · ~${kb} KB`;
+    maxRev = st.rev;
+    scrubber.max = String(maxRev);
+    layersEl.innerHTML = st.layers.slice().reverse().map(l => `
+      <div class="layer-row ${l.name === st.active_layer ? "active" : ""}">
+        <span>${l.visible ? "●" : "○"} ${l.name}</span>
+        <span style="color:var(--muted)">${l.strokes}</span>
+      </div>
+    `).join("");
+    if (followLive && !playing) loadFrame(maxRev);
+  }
+
+  gridBtn.addEventListener("click", () => {
+    showGrid = !showGrid;
+    gridBtn.classList.toggle("active", showGrid);
+    loadFrame(currentRev);
+  });
+
+  scrubber.addEventListener("input", () => {
+    stopPlay();
+    loadFrame(Number(scrubber.value));
+  });
+
+  speedBtn.addEventListener("click", () => {
+    speedIdx = (speedIdx + 1) % speeds.length;
+    speedMs = speeds[speedIdx][0];
+    speedBtn.textContent = speeds[speedIdx][1];
+    if (playing) { stopPlay(); startPlay(); }
+  });
+
+  function stopPlay() {
+    playing = false;
+    playBtn.textContent = "Play Timelapse";
+    if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  }
+  function startPlay() {
+    if (maxRev === 0) return;
+    playing = true;
+    playBtn.textContent = "Pause";
+    let r = currentRev >= maxRev ? 0 : currentRev;
+    loadFrame(r);
+    playTimer = setInterval(() => {
+      r += 1;
+      if (r > maxRev) { stopPlay(); return; }
+      loadFrame(r);
+    }, speedMs);
+  }
+  playBtn.addEventListener("click", () => playing ? stopPlay() : startPlay());
+
+  let sampleTimer = null;
+  img.addEventListener("mousemove", (e) => {
+    const rect = img.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const gx = Math.round(((e.clientX - rect.left) / rect.width) * 1000);
+    const gy = Math.round(((e.clientY - rect.top) / rect.height) * gridH);
+    hoverCoords.textContent = `x=${gx} y=${gy}`;
+    if (!sampleTimer) {
+      sampleTimer = setTimeout(async () => {
+        sampleTimer = null;
+        try {
+          const res = await fetch(`/api/sample?x=${gx}&y=${gy}`).then(r => r.json());
+          if (res.hex) {
+            hoverSwatch.style.background = res.hex;
+            hoverCoords.textContent = `x=${gx} y=${gy} ${res.hex}`;
+          }
+        } catch {}
+      }, 90);
+    }
+  });
+
+  function connectWs() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    ws.onopen = () => liveDot.classList.remove("offline");
+    ws.onclose = () => {
+      liveDot.classList.add("offline");
+      setTimeout(connectWs, 1200);
+    };
+    ws.onmessage = () => refreshStatus(true);
+  }
+
+  refreshStatus(true);
+  connectWs();
+})();
+</script>
+</body>
+</html>

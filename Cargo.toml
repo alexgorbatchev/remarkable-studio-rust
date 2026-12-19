@@ -1,0 +1,34 @@
+[package]
+name = "remarkable-studio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Real-time token-efficient native reMarkable ink painting studio with live browser viewer, timelapse replay, CLI, and MCP server"
+license = "MIT"
+repository = "https://github.com/alexgorbatchev/remarkable-studio-rust"
+
+[[bin]]
+name = "remarkable-studio"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+futures-util = "0.3"
+png = "0.17"
+remarkable-ink = { git = "https://github.com/alexgorbatchev/remarkable-ink-rust.git", rev = "a7c312e62ad8fb80cde997f22e8da01c42c25829" }
+remarkable-render = { git = "https://github.com/alexgorbatchev/remarkable-render-rust.git", rev = "5a808aaf4b3a3a97bcaad92b70f54d81901dc39e", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+rmscene = { git = "https://github.com/alexgorbatchev/rmscene-rust.git", rev = "b242edd3bd998d3e09896f9e0afe8fcc0cb38677" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "io-std", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio-tungstenite = "0.26"
+
+[lints.rust]
+unsafe_code = "forbid"

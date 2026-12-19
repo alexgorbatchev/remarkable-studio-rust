@@ -1,0 +1,91 @@
+`remarkable-studio` is a real-time, token-efficient painting studio for native reMarkable v6 `.rm` artwork with a live watchable browser canvas, timelapse replay, compact painting DSL, CLI, and MCP JSON-RPC server.
+
+# What It Does
+
+- **Real-time watchable canvas:** Runs a local HTTP + WebSocket studio viewer where every stroke batch renders live as it arrives, with layer summaries, live hover `(x, y)` coordinates + `#hex` eyedropper, and one-click `.rm` / PNG export.
+- **Timelapse replay & undo/redo:** Records every painting batch, undo, and redo in an append-only `journal.jsonl` so you can scrub or play back any revision `0..N` from blank canvas to finished painting and roll back mistakes cleanly.
+- **Token-efficient painting DSL:** Replaces verbose JSON with a compact line-based syntax (`use`, `layer`, `s`, `l`, `dot`, `arc`, `grad`, `oval`, `poly`, `undo`, `redo`) on a normalized `0..1000` top-left coordinate grid with sticky brush state and inline `#hex` color/width/taper overrides.
+- **On-demand vision feedback:** Returns 1-line text receipts by default and renders compact downscaled PNGs (`512px` full page or `384px` auto-cropped around the edited region) with an optional numbered `0..1000` coordinate grid overlay so agents read exact coordinates directly off the image.
+- **Native Paper Pro fidelity:** Synthesizes real v6 `.rm` strokes via [remarkable-ink](https://github.com/alexgorbatchev/remarkable-ink-rust) and rasterizes them with [remarkable-render](https://github.com/alexgorbatchev/remarkable-render-rust) (`default-features = false`, zero PDFium or C dependencies), so live previews and exported `.rm` files match physical Paper Pro hardware 1:1.
+- **CLI + MCP server:** Drives live or offline sessions from the terminal or exposes `studio_paint`, `studio_view`, `studio_sample`, `studio_undo`, `studio_redo`, `studio_status`, and `studio_export` over standard MCP stdio JSON-RPC.
+
+# How It Works
+
+1. Start a live canvas (`remarkable-studio serve`) or launch the MCP server (`remarkable-studio mcp`), then open the printed local URL in a browser to watch strokes land in real time.
+2. Send compact DSL batches (`remarkable-studio paint` or `studio_paint`) using sticky brush settings and `0..1000` grid coordinates.
+3. Inspect full or auto-cropped previews with `--grid`, sample existing colors with `sample`, undo/redo revisions freely, and export a ready-to-push native `.rm` file (`remarkable-studio export -o painting.rm`).
+
+# How it Really Works
+
+- Grid coordinates map `x` linearly across `0..1000` and `y` proportionally across `0..grid_height` (`1333.3` for portrait Paper Pro / rM2, `1777.8` for portrait Paper Pro Move, `750.0` for landscape Paper Pro) directly into reMarkable's center-origin native `.rm` space.
+- `grad`, `oval`, and `poly` synthesize dense overlapping opaque `Paintbrush` strokes (with smooth RGB interpolation and organic jitter) so base tones and 3D sfumato forms cover seamlessly without scanline gaps or concentric target rings.
+- Every `serve` instance writes `<session>/session.json` with its local URL so subsequent CLI `paint`, `undo`, `redo`, and `status` commands automatically attach to the running live viewer and broadcast WebSocket updates; when no server is running, commands operate directly against `<session>/journal.jsonl`.
+- `unsafe_code = "forbid"` is enforced crate-wide, and `remarkable-render` runs without the `pdf` feature so builds require zero native C libraries or PDFium downloads.
+
+# Installation
+
+```sh
+cargo install --git https://github.com/alexgorbatchev/remarkable-studio-rust.git
+```
+
+# Quick Start
+
+Start a live browser canvas in one terminal:
+
+```sh
+remarkable-studio --session ./my-painting serve --profile paper-pro --title "Portrait Study" --port 3845
+```
+
+Paint batches from another terminal (watch them appear live at `http://127.0.0.1:3845`):
+
+```sh
+remarkable-studio --session ./my-painting paint --view full --grid -o preview.png --dsl '
+  use paintbrush w=42 layer=bg
+  grad 0,0 1000,550 #6c866c #c4c694
+  layer subject
+  oval 480,380 140,180 #7a4f25 #e6c278 rot=-4 soft=0.8
+  s calligraphy #381e10 w=6 410,340 440,332 470,342
+'
+remarkable-studio --session ./my-painting sample 480,380
+remarkable-studio --session ./my-painting export -o painting.rm
+```
+
+Run as a standard MCP stdio server (also launches a live watchable browser viewer on an ephemeral port printed to stderr):
+
+```sh
+remarkable-studio --session ./my-painting mcp --profile paper-pro --title "Live MCP Canvas"
+```
+
+# Painting DSL Reference
+
+Commands are separated by newlines or `;`. Lines starting with `# ` or text after `//` are comments.
+
+| Command | Syntax | Description |
+| :--- | :--- | :--- |
+| `use` | `use [tool] [#hex\|name] [w=<n>] [t=<0..1>] [p=<0..1>] [layer=<name>]` | Updates sticky brush state for subsequent commands. |
+| `layer` | `layer <name> [show\|hide\|clear\|top\|bottom]` | Selects or manages named layers. |
+| `s` / `spline` | `s [overrides] x1,y1 x2,y2 [x3,y3 ...]` | Smooth Catmull-Rom curved brushstroke. |
+| `l` / `line` | `l [overrides] x1,y1 x2,y2 [...]` | Crisp straight polyline stroke. |
+| `dot` / `dab` | `dot [overrides] x,y [r=<n>]` | Short expressive dab (pupils, catchlights, stars). |
+| `arc` | `arc [overrides] cx,cy r start_deg,end_deg` | Circular arc stroke. |
+| `grad` / `wash` | `grad [overrides] x1,y1 x2,y2 #c1 #c2 [angle=<deg>] [rows=<n>]` | Seamless multi-stroke painterly gradient wash. |
+| `oval` / `sfumato` | `oval [overrides] cx,cy rx,ry [#outer] [#inner] [rot=<deg>] [soft=<0..1>]` | Seamless 3D-lit feathered painterly oval form. |
+| `poly` / `fill` | `poly [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>]` | Seamless painterly polygon fill (solid or 2-color gradient). |
+| `undo` / `redo` | `undo [n]` / `redo [n]` | Rolls back or re-applies `n` revisions. |
+
+Supported tools: `paintbrush` (`brush`/`pb`), `calligraphy` (`cal`), `pencil` (`pen`), `mechanical-pencil` (`mech`), `fineliner` (`fine`), `ballpoint` (`ball`), `marker`, `highlighter` (`hi`), `shader` (`sh`), `eraser` (`er`).
+
+# Options & Flags
+
+Global option: `--session <dir>` (`-s`, default `.remarkable-studio`).
+
+| Subcommand | Key Flags | Purpose |
+| :--- | :--- | :--- |
+| `serve` | `--profile`, `--orientation`, `--title`, `--port` | Runs the live local web viewer and REST/WebSocket API. |
+| `paint` | `--dsl`, `--file`, `--view none\|full\|auto\|crop:x,y,w,h`, `--grid`, `--max-dim`, `--out` | Applies a DSL batch to the live server or offline journal. |
+| `view` | `--mode`, `--grid`, `--max-dim`, `--rev`, `--layer`, `--output` | Renders a full, cropped, or historical timelapse PNG. |
+| `sample` | `x,y ...` | Eyedropper returning live composited `#rrggbb` colors. |
+| `undo` / `redo` | `[count]` | Steps backward or forward through the journal timeline. |
+| `export` | `--output`, `--rev` | Writes a valid native v6 `.rm` file. |
+| `status` | — | Prints live viewer URL, revision, layer counts, and byte estimate. |
+| `mcp` | `--profile`, `--orientation`, `--title`, `--port` | Runs the MCP JSON-RPC 2.0 server over stdio with a live viewer. |

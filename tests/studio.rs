@@ -1,0 +1,645 @@
+use std::io::Cursor;
+
+use futures_util::StreamExt;
+use remarkable_ink::{CanvasProfile, Orientation};
+use remarkable_studio::cli::{Cli, Command, OrientationArg, ProfileArg, run_cli};
+use remarkable_studio::{
+    BrushState, GridSpace, McpHandler, PaintRequest, StudioRenderer, StudioSession, StudioState,
+    ViewMode, ViewOptions, compile_dsl, probe_live_server, remote_paint, remote_undo_redo,
+    run_mcp_stdio, spawn_server,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+#[test]
+fn dsl_compiles_all_primitives_inline_overrides_and_errors() {
+    let space = GridSpace::new(CanvasProfile::PaperPro, Orientation::Portrait);
+    let init = BrushState::default();
+    let script = r#"
+        // comment line
+        # also a comment
+        use paintbrush #c8964e w=18 t=0.25 p=0.92 layer=sky
+        grad 0,0 1000,400 #6c866c #c4c694 angle=5 rows=6
+        oval 500,320 120,160 #7a4f25 #e6c278 rot=-6 soft=0.8
+        poly 100,600 900,600 900,1100 100,1100 #2a1e20 #161014 angle=12
+        layer detail
+        s calligraphy #3c2010 w=6 t=0.15 p=0.95 400,260 450,245 500,262
+        l fineliner red w=3 420,280 480,280
+        dot #fff0c8 r=3 440,255
+        arc blue w=4 500,500 80 0,180
+        s pencil black 100,100 150,120; s mech gray 160,100 200,120
+        s ballpoint white 210,100 240,120; s marker yellow 250,100 280,120
+        s highlighter green 290,100 320,120; s shader pink 330,100 360,120
+        s eraser cyan 370,100 400,120; s #abc magenta 410,100 440,120
+        s #11223380 450,100 480,120
+        layer detail hide
+        layer detail show
+        layer sky bottom
+        layer detail top
+        layer sky clear
+    "#;
+
+    let batch = compile_dsl(script, space, &init, 42).unwrap();
+    assert!(batch.strokes.len() > 30);
+    assert!(batch.bounds.is_some());
+    assert_eq!(batch.final_state.layer, "detail");
+    assert!(batch.directives.len() >= 6);
+
+    // Inline undo/redo parsing
+    let undo_b = compile_dsl("undo 2", space, &init, 1).unwrap();
+    assert_eq!(undo_b.undo_steps, 2);
+    let redo_b = compile_dsl("redo", space, &init, 1).unwrap();
+    assert_eq!(redo_b.redo_steps, 1);
+
+    // Syntax error coverage
+    for bad in [
+        "bogus 10,10 20,20",
+        "s 10,10",
+        "use w=0",
+        "use w=nan",
+        "use layer=",
+        "use #12",
+        "use #zzzzzz",
+        "use #zzz",
+        "use unknown_tok",
+        "layer",
+        "layer main explode",
+        "undo nope",
+        "redo nope",
+        "dot",
+        "arc 10,10",
+        "arc 10,10 0,90",
+        "arc 10,10 -5 0,90",
+        "grad 10,10",
+        "grad 0,0 100,100 rows=bad",
+        "oval 10,10",
+        "oval 10,10 0,0",
+        "poly 10,10 20,20",
+    ] {
+        assert!(
+            compile_dsl(bad, space, &init, 1).is_err(),
+            "expected error for: {bad}"
+        );
+    }
+}
+
+#[test]
+fn session_journal_roundtrip_undo_redo_and_timelapse_render_and_eyedropper() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("canvas");
+
+    let mut session = StudioSession::open_or_create(
+        &dir,
+        CanvasProfile::PaperPro,
+        Orientation::Portrait,
+        "Portrait Study",
+    )
+    .unwrap();
+    assert_eq!(session.rev(), 0);
+
+    // Paint sky and a vivid red circle in the center so eyedropper can verify exact color.
+    let r1 = session
+        .paint("use paintbrush w=48 layer=bg\ngrad 0,0 1000,1333 #206090 #206090")
+        .unwrap();
+    assert_eq!(r1.rev, 1);
+    assert!(r1.compact_line().contains("rev=1"));
+
+    let r2 = session
+        .paint("layer fg\noval 500,600 180,180 #d03028 #d03028 w=36")
+        .unwrap();
+    assert_eq!(r2.rev, 2);
+
+    // Undo and redo, then branch
+    let u = session.undo(1).unwrap();
+    assert_eq!(u.rev, 1);
+    assert_eq!(session.status().max_redo, 1);
+    let re = session.redo(1).unwrap();
+    assert_eq!(re.rev, 2);
+
+    // Reopen from append-only journal and verify deterministic replay.
+    let reopened = StudioSession::open(&dir).unwrap();
+    assert_eq!(reopened.rev(), 2);
+    assert_eq!(reopened.history_summaries().len(), 3);
+    assert_eq!(
+        reopened.to_rm_bytes().unwrap(),
+        session.to_rm_bytes().unwrap()
+    );
+
+    // Verify exported `.rm` parses cleanly in `rmscene`.
+    let rm_bytes = reopened.to_rm_bytes().unwrap();
+    let scene = rmscene::parse(&rm_bytes).unwrap();
+    assert!(!scene.blocks.is_empty());
+
+    // Render full, auto-cropped, explicit cropped, grid overlay, layer isolation, and rev=1 timelapse.
+    let mut renderer = StudioRenderer::new();
+    let full = renderer
+        .render_view(
+            &reopened,
+            &ViewOptions {
+                mode: ViewMode::Full,
+                max_dim: 320,
+                grid: true,
+                rev: None,
+                layer: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(&full.png[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(full.width <= 320 && full.height <= 320);
+
+    let auto = renderer
+        .render_view(
+            &reopened,
+            &ViewOptions {
+                mode: ViewMode::Auto,
+                max_dim: 256,
+                grid: true,
+                rev: Some(2),
+                layer: Some("fg".to_string()),
+            },
+        )
+        .unwrap();
+    assert_eq!(&auto.png[..8], b"\x89PNG\r\n\x1a\n");
+
+    let rev1 = renderer
+        .render_view(
+            &reopened,
+            &ViewOptions {
+                mode: ViewMode::parse("crop:200,200,400,400").unwrap(),
+                max_dim: 200,
+                grid: false,
+                rev: Some(1),
+                layer: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(rev1.rev, 1);
+
+    // Eyedropper should see reddish pigment at (500, 600) and bluish pigment at (100, 100).
+    let center_hex = renderer.sample_hex(&reopened, 500.0, 600.0).unwrap();
+    let corner_hex = renderer.sample_hex(&reopened, 100.0, 100.0).unwrap();
+    assert_ne!(center_hex, corner_hex);
+    let r_center = u8::from_str_radix(&center_hex[1..3], 16).unwrap();
+    let b_corner = u8::from_str_radix(&corner_hex[5..7], 16).unwrap();
+    assert!(r_center > 150, "expected red center, got {center_hex}");
+    assert!(b_corner > 100, "expected blue corner, got {corner_hex}");
+
+    // ViewMode error checks
+    assert!(ViewMode::parse("weird").is_err());
+    assert!(ViewMode::parse("crop:1,2,0,10").is_err());
+    assert!(ViewMode::parse("crop:1,2,3").is_err());
+    assert!(reopened.to_rm_bytes_at(99).is_err());
+}
+
+#[tokio::test]
+async fn live_server_http_websocket_and_remote_cli_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("live");
+    let session = StudioSession::open_or_create(
+        &dir,
+        CanvasProfile::PaperPro,
+        Orientation::Portrait,
+        "Live Test",
+    )
+    .unwrap();
+
+    let server = spawn_server(session, 0).await.unwrap();
+    let url = server.url.clone();
+
+    assert_eq!(probe_live_server(&dir).await.as_deref(), Some(url.as_str()));
+
+    // Connect WebSocket listener to confirm real-time broadcast events.
+    let ws_url = format!("{}/ws", url.replace("http://", "ws://"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    let client = reqwest::Client::new();
+    let html = client.get(&url).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("Play Timelapse"));
+
+    // Paint via remote client with auto preview PNG returned inline.
+    let paint_resp = remote_paint(
+        &url,
+        &PaintRequest {
+            dsl: "use paintbrush #b85428 w=24\ns 200,300 500,260 800,340".to_string(),
+            view: Some("auto".to_string()),
+            grid: true,
+            max_dim: Some(256),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(paint_resp.receipt.rev, 1);
+    assert!(paint_resp.png_base64.is_some());
+
+    // Live WebSocket should immediately receive the paint event.
+    let ws_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(ws_msg.to_text().unwrap().contains("\"rev\":1"));
+
+    // Check REST endpoints: status, history, sample, render, export, undo, redo.
+    let status: serde_json::Value = client
+        .get(format!("{url}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["rev"], 1);
+
+    let hist: serde_json::Value = client
+        .get(format!("{url}/api/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hist.as_array().unwrap().len(), 2);
+
+    let sample: serde_json::Value = client
+        .get(format!("{url}/api/sample?x=500&y=260"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(sample["hex"].as_str().unwrap().starts_with('#'));
+
+    let png = client
+        .get(format!(
+            "{url}/api/render.png?mode=full&grid=true&max_dim=200"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+    let rm = client
+        .get(format!("{url}/api/export.rm"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(rmscene::parse(&rm).is_ok());
+
+    let undone = remote_undo_redo(&url, "undo", 1).await.unwrap();
+    assert_eq!(undone.receipt.rev, 0);
+    let redone = remote_undo_redo(&url, "redo", 1).await.unwrap();
+    assert_eq!(redone.receipt.rev, 1);
+
+    // Exercise CLI talking to the running live server (`Paint` + `Undo` + `Redo` + `Status`).
+    let out_png = tmp.path().join("cli-live.png");
+    let cli_out = run_cli(Cli {
+        session: dir.clone(),
+        command: Command::Paint {
+            dsl: Some("s #204080 w=14 300,500 700,500".to_string()),
+            file: None,
+            profile: ProfileArg::PaperPro,
+            orientation: OrientationArg::Portrait,
+            view: "full".to_string(),
+            grid: false,
+            max_dim: Some(192),
+            out: Some(out_png.clone()),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(cli_out.contains("rev=2"));
+    assert!(out_png.exists());
+
+    let st_out = run_cli(Cli {
+        session: dir.clone(),
+        command: Command::Status,
+    })
+    .await
+    .unwrap();
+    assert!(st_out.contains(&url));
+
+    let _ = run_cli(Cli {
+        session: dir.clone(),
+        command: Command::Undo { count: 1 },
+    })
+    .await
+    .unwrap();
+    let _ = run_cli(Cli {
+        session: dir.clone(),
+        command: Command::Redo { count: 1 },
+    })
+    .await
+    .unwrap();
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_protocol_and_offline_cli_commands_work_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("mcp");
+    let session = StudioSession::open_or_create(
+        &dir,
+        CanvasProfile::Remarkable2,
+        Orientation::Landscape,
+        "MCP Study",
+    )
+    .unwrap();
+    let state = StudioState::new(session);
+    let handler = McpHandler::new(state, Some("http://127.0.0.1:3845".to_string()));
+    let export_path = tmp.path().join("out.rm");
+
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "studio_paint",
+                "arguments": {
+                    "dsl": "use paintbrush #222222 w=16\ns 100,100 500,300 800,200",
+                    "view": "auto",
+                    "grid": true,
+                    "max_dim": 200
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "studio_view", "arguments": { "mode": "full", "max_dim": 200 } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "studio_sample", "arguments": { "x": 500, "y": 300 } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "studio_status", "arguments": {} }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": { "name": "studio_export", "arguments": { "output": export_path.to_str().unwrap() } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "studio_undo", "arguments": { "count": 1 } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "studio_redo", "arguments": { "count": 1 } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "unknown_tool", "arguments": {} }
+        }),
+        json!({"jsonrpc": "2.0", "id": 12, "method": "unknown/method"}),
+    ];
+
+    let mut input = String::new();
+    for req in &requests {
+        input.push_str(&req.to_string());
+        input.push('\n');
+    }
+    input.push_str("{broken json\n");
+
+    let mut out_buf = Vec::new();
+    run_mcp_stdio(&handler, Cursor::new(input.as_bytes()), &mut out_buf)
+        .await
+        .unwrap();
+    let lines: Vec<serde_json::Value> = String::from_utf8(out_buf)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // 12 requests with IDs + 1 parse error = 13 responses (notification skipped).
+    assert_eq!(lines.len(), 13);
+    assert_eq!(
+        lines[0]["result"]["serverInfo"]["name"],
+        "remarkable-studio"
+    );
+    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(lines[3]["result"]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(lines[3]["result"]["content"][1]["type"], "image");
+    assert!(
+        lines[6]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("3845")
+    );
+    assert!(export_path.exists());
+    assert!(lines[10]["error"].is_object());
+    assert!(lines[11]["error"].is_object());
+    assert_eq!(lines[12]["error"]["code"], -32700);
+
+    // Exercise offline CLI path end-to-end (no live server).
+    let off_dir = tmp.path().join("offline");
+    let dsl_file = tmp.path().join("strokes.dsl");
+    std::fs::write(
+        &dsl_file,
+        "use paintbrush #aa3322 w=20\noval 500,500 120,120 #aa3322 #f0c080",
+    )
+    .unwrap();
+    let off_png = tmp.path().join("off.png");
+    let off_rm = tmp.path().join("off.rm");
+
+    run_cli(Cli {
+        session: off_dir.clone(),
+        command: Command::Paint {
+            dsl: None,
+            file: Some(dsl_file),
+            profile: ProfileArg::PaperProMove,
+            orientation: OrientationArg::Portrait,
+            view: "full".to_string(),
+            grid: true,
+            max_dim: Some(200),
+            out: Some(off_png.clone()),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(off_png.exists());
+
+    let view_png = tmp.path().join("view.png");
+    run_cli(Cli {
+        session: off_dir.clone(),
+        command: Command::View {
+            mode: "auto".to_string(),
+            grid: true,
+            max_dim: Some(200),
+            rev: Some(1),
+            layer: None,
+            output: view_png.clone(),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(view_png.exists());
+
+    let sample_out = run_cli(Cli {
+        session: off_dir.clone(),
+        command: Command::Sample {
+            points: vec!["500,500".to_string()],
+        },
+    })
+    .await
+    .unwrap();
+    assert!(sample_out.contains('#'));
+
+    run_cli(Cli {
+        session: off_dir.clone(),
+        command: Command::Export {
+            output: off_rm.clone(),
+            rev: Some(1),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(rmscene::parse(&std::fs::read(&off_rm).unwrap()).is_ok());
+
+    run_cli(Cli {
+        session: off_dir.clone(),
+        command: Command::Undo { count: 1 },
+    })
+    .await
+    .unwrap();
+    run_cli(Cli {
+        session: off_dir.clone(),
+        command: Command::Redo { count: 1 },
+    })
+    .await
+    .unwrap();
+    let status_txt = run_cli(Cli {
+        session: off_dir,
+        command: Command::Status,
+    })
+    .await
+    .unwrap();
+    assert!(status_txt.contains("rev: 1"));
+}
+
+#[test]
+fn subprocess_binary_executes_paint_view_export_mcp_and_error_paths() {
+    use std::io::Write;
+    use std::process::{Command as ProcCommand, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_remarkable-studio");
+    let tmp = TempDir::new().unwrap();
+    let session = tmp.path().join("sub");
+    let out_png = tmp.path().join("sub.png");
+    let out_rm = tmp.path().join("sub.rm");
+
+    // Paint via stdin
+    let mut child = ProcCommand::new(bin)
+        .args([
+            "--session",
+            session.to_str().unwrap(),
+            "paint",
+            "--view",
+            "full",
+            "--grid",
+            "--max-dim",
+            "180",
+            "--out",
+            out_png.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"use paintbrush #2b5a88 w=22\ngrad 0,0 1000,600 #2b5a88 #d8b46c\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("rev=1"));
+    assert!(out_png.exists());
+
+    // Export and status via subprocess
+    let exp = ProcCommand::new(bin)
+        .args([
+            "--session",
+            session.to_str().unwrap(),
+            "export",
+            "-o",
+            out_rm.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(exp.status.success());
+    assert!(rmscene::parse(&std::fs::read(&out_rm).unwrap()).is_ok());
+
+    // MCP mode over real stdio pipes (initializes live viewer on ephemeral port 0, answers JSON-RPC, exits on EOF)
+    let mut mcp = ProcCommand::new(bin)
+        .args(["--session", session.to_str().unwrap(), "mcp", "--port", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = mcp.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "studio_status", "arguments": {}}})
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp.wait_with_output().unwrap();
+    assert!(
+        mcp_out.status.success(),
+        "mcp stderr: {}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    let stdout_str = String::from_utf8_lossy(&mcp_out.stdout);
+    assert!(stdout_str.contains("remarkable-studio"));
+    assert!(stdout_str.contains("viewer_url"));
+
+    // Invalid DSL exits non-zero with a clean stderr diagnostic
+    let bad = ProcCommand::new(bin)
+        .args([
+            "--session",
+            session.to_str().unwrap(),
+            "paint",
+            "--dsl",
+            "notacommand 10,10",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("error:"));
+
+    // Corrupt journal returns typed error on open
+    let corrupt_dir = tmp.path().join("corrupt");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("journal.jsonl"), "{not-json\n").unwrap();
+    assert!(StudioSession::open(&corrupt_dir).is_err());
+
+    let empty_dir = tmp.path().join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::write(empty_dir.join("journal.jsonl"), "\n").unwrap();
+    assert!(StudioSession::open(&empty_dir).is_err());
+}
