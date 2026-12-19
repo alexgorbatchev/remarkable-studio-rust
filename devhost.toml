@@ -1,7 +1,13 @@
 name = "remarkable-studio"
 
 [services.studio]
-command = "./target/release/remarkable-studio --session \"${REMARKABLE_STUDIO_SESSION:-.remarkable-studio}\" serve --port {{ services.studio.port }} --title \"${REMARKABLE_STUDIO_TITLE:-Remarkable Studio}\""
+command = [
+  "/bin/sh",
+  "-c",
+  "exec ./target/release/remarkable-studio --session \"${REMARKABLE_STUDIO_SESSION:-.remarkable-studio}\" serve --port \"$1\" --title \"${REMARKABLE_STUDIO_TITLE:-Remarkable Studio}\"",
+  "--",
+  "{{ services.studio.port }}",
+]
 host = "remarkable-studio"
 port = "auto"
 primary = true
