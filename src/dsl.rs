@@ -463,13 +463,8 @@ fn strip_comment(line: &str) -> &str {
         }
         if bytes[i] == b'#' {
             let at_start = i == 0;
-            let followed_by_hex = line[i + 1..]
-                .chars()
-                .take(6)
-                .filter(|c| c.is_ascii_hexdigit())
-                .count()
-                >= 3;
-            if at_start && !followed_by_hex {
+            let next_is_hex = bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit);
+            if at_start && !next_is_hex {
                 return "";
             }
         }
@@ -921,22 +916,24 @@ fn emit_oval_fill(
         }
     }
 
-    // Pass 2: Soft perimeter contour stroke blending the rim smoothly.
-    let rim_steps = 28usize;
-    let mut rim_pts = Vec::with_capacity(rim_steps + 1);
-    for i in 0..=rim_steps {
-        let a = (i as f32 / rim_steps as f32) * 2.0 * PI;
-        rim_pts.push(to_world(a.cos() * rx * 0.96, a.sin() * ry * 0.96));
+    // Pass 2: Soft perimeter contour stroke only for crisp forms (`soft < 0.5`).
+    if soft < 0.5 {
+        let rim_steps = 28usize;
+        let mut rim_pts = Vec::with_capacity(rim_steps + 1);
+        for i in 0..=rim_steps {
+            let a = (i as f32 / rim_steps as f32) * 2.0 * PI;
+            rim_pts.push(to_world(a.cos() * rx * 0.96, a.sin() * ry * 0.96));
+        }
+        let mut rim_state = local.clone();
+        rim_state.color = mix_color(c_outer, c_inner, 0.15, 0.0);
+        rim_state.width = (brush_w * 0.72).max(2.5);
+        let rim_stroke =
+            synthesize_grid_stroke(&rim_pts, false, &rim_state, space, true, salt, bounds)?;
+        out.push(LayeredStroke {
+            layer: local.layer,
+            stroke: rim_stroke,
+        });
     }
-    let mut rim_state = local.clone();
-    rim_state.color = mix_color(c_outer, c_inner, 0.15, 0.0);
-    rim_state.width = (brush_w * 0.72).max(2.5);
-    let rim_stroke =
-        synthesize_grid_stroke(&rim_pts, false, &rim_state, space, true, salt, bounds)?;
-    out.push(LayeredStroke {
-        layer: local.layer,
-        stroke: rim_stroke,
-    });
     Ok(())
 }
 

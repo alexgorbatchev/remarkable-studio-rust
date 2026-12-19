@@ -18,9 +18,11 @@ fn dsl_compiles_all_primitives_inline_overrides_and_errors() {
     let script = r#"
         // comment line
         # also a comment
+        # Base 3D-lit oval comment with hex letters in word
         use paintbrush #c8964e w=18 t=0.25 p=0.92 layer=sky
         grad 0,0 1000,400 #6c866c #c4c694 angle=5 rows=6
         oval 500,320 120,160 #7a4f25 #e6c278 rot=-6 soft=0.8
+        oval 220,320 40,40 #7a4f25 #e6c278 soft=0.2
         poly 100,600 900,600 900,1100 100,1100 #2a1e20 #161014 angle=12
         layer detail
         s calligraphy #3c2010 w=6 t=0.15 p=0.95 400,260 450,245 500,262
