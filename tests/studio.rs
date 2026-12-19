@@ -152,6 +152,7 @@ fn session_journal_roundtrip_undo_redo_and_timelapse_render_and_eyedropper() {
                 grid: true,
                 rev: None,
                 layer: None,
+                ..ViewOptions::default()
             },
         )
         .unwrap();
@@ -167,6 +168,7 @@ fn session_journal_roundtrip_undo_redo_and_timelapse_render_and_eyedropper() {
                 grid: true,
                 rev: Some(2),
                 layer: Some("fg".to_string()),
+                ..ViewOptions::default()
             },
         )
         .unwrap();
@@ -181,10 +183,63 @@ fn session_journal_roundtrip_undo_redo_and_timelapse_render_and_eyedropper() {
                 grid: false,
                 rev: Some(1),
                 layer: None,
+                ..ViewOptions::default()
             },
         )
         .unwrap();
     assert_eq!(rev1.rev, 1);
+
+    // Sight-size reference comparison (2-up and 3-up with grayscale + luminance diff heatmap)
+    let ref_path = tmp.path().join("ref.png");
+    std::fs::write(&ref_path, &full.png).unwrap();
+    let cmp_2up = renderer
+        .render_view(
+            &reopened,
+            &ViewOptions {
+                mode: ViewMode::Full,
+                max_dim: 240,
+                grid: true,
+                compare: Some(ref_path.clone()),
+                grayscale: true,
+                diff: false,
+                ..ViewOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(&cmp_2up.png[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(cmp_2up.width > cmp_2up.height);
+    assert!(cmp_2up.luma_mae.unwrap() < 40.0);
+
+    let cmp_3up = renderer
+        .render_view(
+            &reopened,
+            &ViewOptions {
+                mode: ViewMode::parse("crop:100,100,500,500").unwrap(),
+                max_dim: 180,
+                grid: true,
+                compare: Some(ref_path),
+                grayscale: true,
+                diff: true,
+                ..ViewOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(&cmp_3up.png[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(cmp_3up.width > 3 * 160);
+    assert!(cmp_3up.luma_mae.is_some());
+
+    // Missing reference image returns an error
+    assert!(
+        renderer
+            .render_view(
+                &reopened,
+                &ViewOptions {
+                    compare: Some(tmp.path().join("missing.png")),
+                    ..ViewOptions::default()
+                },
+            )
+            .is_err()
+    );
 
     // Eyedropper should see reddish pigment at (500, 600) and bluish pigment at (100, 100).
     let center_hex = renderer.sample_hex(&reopened, 500.0, 600.0).unwrap();
@@ -488,12 +543,35 @@ async fn mcp_protocol_and_offline_cli_commands_work_end_to_end() {
             max_dim: Some(200),
             rev: Some(1),
             layer: None,
+            compare: None,
+            grayscale: false,
+            diff: false,
             output: view_png.clone(),
         },
     })
     .await
     .unwrap();
     assert!(view_png.exists());
+
+    let cmp_png = tmp.path().join("view-compare.png");
+    let cmp_out = run_cli(Cli {
+        session: off_dir.clone(),
+        command: Command::View {
+            mode: "full".to_string(),
+            grid: true,
+            max_dim: Some(200),
+            rev: Some(1),
+            layer: None,
+            compare: Some(off_png.clone()),
+            grayscale: true,
+            diff: true,
+            output: cmp_png.clone(),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(cmp_png.exists());
+    assert!(cmp_out.contains("luma_mae="));
 
     let sample_out = run_cli(Cli {
         session: off_dir.clone(),

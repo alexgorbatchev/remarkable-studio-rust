@@ -16,6 +16,7 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 png = "0.17"
 remarkable-ink = { git = "https://github.com/alexgorbatchev/remarkable-ink-rust.git", rev = "a7c312e62ad8fb80cde997f22e8da01c42c25829" }
 remarkable-render = { git = "https://github.com/alexgorbatchev/remarkable-render-rust.git", rev = "5a808aaf4b3a3a97bcaad92b70f54d81901dc39e", default-features = false }

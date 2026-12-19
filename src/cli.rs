@@ -126,6 +126,15 @@ pub enum Command {
         /// Isolate one layer by name.
         #[arg(long)]
         layer: Option<String>,
+        /// Reference image path rendered side-by-side at matching canvas coordinates (sight-size grid).
+        #[arg(long)]
+        compare: Option<PathBuf>,
+        /// Desaturate the side-by-side reference panel to neutral grayscale for value matching.
+        #[arg(long)]
+        grayscale: bool,
+        /// Include a 3rd signed luminance-error heatmap panel (blue = too bright, red = too dark) with `--compare`.
+        #[arg(long)]
+        diff: bool,
         /// Destination PNG path.
         #[arg(long, short = 'o')]
         output: PathBuf,
@@ -266,6 +275,7 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
                         grid,
                         rev: Some(receipt.rev),
                         layer: None,
+                        ..ViewOptions::default()
                     },
                 )?;
                 if let Some(parent) = out_path.parent()
@@ -283,6 +293,9 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
             max_dim,
             rev,
             layer,
+            compare,
+            grayscale,
+            diff,
             output,
         } => {
             let parsed_mode = ViewMode::parse(&mode)?;
@@ -300,6 +313,9 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
                     grid,
                     rev,
                     layer,
+                    compare,
+                    grayscale,
+                    diff,
                 },
             )?;
             if let Some(parent) = output.parent()
@@ -308,8 +324,12 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&output, &rendered.png)?;
+            let mae_suffix = rendered
+                .luma_mae
+                .map(|m| format!(" luma_mae={m:.2}"))
+                .unwrap_or_default();
             Ok(format!(
-                "wrote {} (rev={} {}x{} {} bytes)",
+                "wrote {} (rev={} {}x{} {} bytes{mae_suffix})",
                 output.display(),
                 rendered.rev,
                 rendered.width,

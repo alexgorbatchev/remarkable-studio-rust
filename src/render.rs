@@ -3,14 +3,16 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
+use image::imageops::FilterType;
 use remarkable_ink::{CanvasProfile, Orientation};
 use remarkable_render::{
     Background, CropRegion, DeviceProfile, LayerFilter, Orientation as RenderOrientation,
     RenderOptions, render_rm_to_png,
 };
 
-use crate::dsl::{GRID_WIDTH, GridBounds};
+use crate::dsl::{GRID_WIDTH, GridBounds, GridSpace};
 use crate::error::{Error, Result};
 use crate::session::StudioSession;
 
@@ -75,6 +77,12 @@ pub struct ViewOptions {
     pub grid: bool,
     pub rev: Option<usize>,
     pub layer: Option<String>,
+    /// Optional reference image path rendered side-by-side at matching canvas coordinates.
+    pub compare: Option<PathBuf>,
+    /// Desaturate the reference panel to neutral Rec. 709 grayscale for monochrome value studies.
+    pub grayscale: bool,
+    /// When `compare` is set, append a 3rd signed luminance-error heatmap panel (blue = too bright, red = too dark).
+    pub diff: bool,
 }
 
 impl Default for ViewOptions {
@@ -85,6 +93,9 @@ impl Default for ViewOptions {
             grid: false,
             rev: None,
             layer: None,
+            compare: None,
+            grayscale: false,
+            diff: false,
         }
     }
 }
@@ -106,6 +117,8 @@ pub struct ViewOutput {
     pub height: u32,
     pub region: GridBounds,
     pub png: Vec<u8>,
+    /// Mean absolute luminance error (`0..255`) against `compare` reference when provided.
+    pub luma_mae: Option<f32>,
 }
 
 /// In-memory revision-keyed renderer with eyedropper support.
@@ -172,17 +185,44 @@ impl StudioRenderer {
             render_region_rgba(session, rev, region, max_dim, opts.layer.as_deref())?
         };
 
-        if opts.grid {
-            draw_grid_overlay(&mut frame);
-        }
+        let (final_frame, luma_mae) = if let Some(ref_path) = opts.compare.as_deref() {
+            let mut ref_frame = render_reference_region(
+                ref_path,
+                space,
+                frame.region,
+                frame.width,
+                frame.height,
+                opts.grayscale,
+            )?;
+            let (mut diff_frame, mae) = compute_luma_diff_frame(&ref_frame, &frame);
+            if opts.grid {
+                draw_grid_overlay(&mut ref_frame);
+                draw_grid_overlay(&mut frame);
+                if opts.diff {
+                    draw_grid_overlay(&mut diff_frame);
+                }
+            }
+            let stitched = if opts.diff {
+                stitch_frames_horizontally(&[ref_frame, frame, diff_frame], 4)
+            } else {
+                stitch_frames_horizontally(&[ref_frame, frame], 4)
+            };
+            (stitched, Some(mae))
+        } else {
+            if opts.grid {
+                draw_grid_overlay(&mut frame);
+            }
+            (frame, None)
+        };
 
-        let png = encode_rgba_png(frame.width, frame.height, &frame.rgba)?;
+        let png = encode_rgba_png(final_frame.width, final_frame.height, &final_frame.rgba)?;
         Ok(ViewOutput {
             rev,
-            width: frame.width,
-            height: frame.height,
-            region: frame.region,
+            width: final_frame.width,
+            height: final_frame.height,
+            region: final_frame.region,
             png,
+            luma_mae,
         })
     }
 
@@ -301,6 +341,167 @@ fn render_region_rgba(
         rgba,
         region,
     })
+}
+
+fn render_reference_region(
+    path: &Path,
+    space: GridSpace,
+    region: GridBounds,
+    out_w: u32,
+    out_h: u32,
+    grayscale: bool,
+) -> Result<RenderedFrame> {
+    let img = image::open(path)
+        .map_err(|e| Error::Png(format!("open reference {}: {e}", path.display())))?;
+    let rgba_img = img.to_rgba8();
+    let (src_w, src_h) = rgba_img.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return Err(Error::Png(
+            "reference image has zero dimensions".to_string(),
+        ));
+    }
+
+    // Center cover-crop the reference to match the canvas aspect ratio so grid coordinates align 1:1.
+    let target_aspect = f64::from(GRID_WIDTH) / f64::from(space.grid_height.max(1.0));
+    let src_aspect = f64::from(src_w) / f64::from(src_h);
+    let (cover_x, cover_y, cover_w, cover_h) = if src_aspect > target_aspect {
+        let cw = ((f64::from(src_h) * target_aspect).round() as u32).clamp(1, src_w);
+        ((src_w - cw) / 2, 0, cw, src_h)
+    } else {
+        let ch = ((f64::from(src_w) / target_aspect).round() as u32).clamp(1, src_h);
+        (0, (src_h - ch) / 2, src_w, ch)
+    };
+
+    let u0 = (region.min_x / GRID_WIDTH).clamp(0.0, 1.0);
+    let u1 = (region.max_x / GRID_WIDTH).clamp(u0, 1.0);
+    let v0 = (region.min_y / space.grid_height.max(1.0)).clamp(0.0, 1.0);
+    let v1 = (region.max_y / space.grid_height.max(1.0)).clamp(v0, 1.0);
+
+    let cx = cover_x + ((u0 * cover_w as f32).floor() as u32).min(cover_w.saturating_sub(1));
+    let cy = cover_y + ((v0 * cover_h as f32).floor() as u32).min(cover_h.saturating_sub(1));
+    let cw = (((u1 - u0) * cover_w as f32).round() as u32)
+        .max(1)
+        .min(src_w.saturating_sub(cx).max(1));
+    let ch = (((v1 - v0) * cover_h as f32).round() as u32)
+        .max(1)
+        .min(src_h.saturating_sub(cy).max(1));
+
+    let cropped = image::imageops::crop_imm(&rgba_img, cx, cy, cw, ch).to_image();
+    let resized =
+        image::imageops::resize(&cropped, out_w.max(1), out_h.max(1), FilterType::Triangle);
+    let mut rgba = resized.into_raw();
+    if grayscale {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let y =
+                (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            px[0] = y;
+            px[1] = y;
+            px[2] = y;
+            px[3] = 255;
+        }
+    }
+    Ok(RenderedFrame {
+        width: out_w.max(1),
+        height: out_h.max(1),
+        rgba,
+        region,
+    })
+}
+
+fn compute_luma_diff_frame(
+    ref_frame: &RenderedFrame,
+    canvas: &RenderedFrame,
+) -> (RenderedFrame, f32) {
+    let w = canvas.width;
+    let h = canvas.height;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let mut sum_abs = 0.0_f64;
+    let n = (w as usize) * (h as usize);
+
+    for i in 0..n {
+        let o = i * 4;
+        let rl = 0.2126 * f32::from(ref_frame.rgba[o])
+            + 0.7152 * f32::from(ref_frame.rgba[o + 1])
+            + 0.0722 * f32::from(ref_frame.rgba[o + 2]);
+        let cl = 0.2126 * f32::from(canvas.rgba[o])
+            + 0.7152 * f32::from(canvas.rgba[o + 1])
+            + 0.0722 * f32::from(canvas.rgba[o + 2]);
+        let err = cl - rl; // > 0: canvas too bright (darken); < 0: canvas too dark (lighten)
+        sum_abs += f64::from(err.abs());
+
+        let (r, g, b) = if err.abs() < 12.0 {
+            (28u8, 30u8, 34u8)
+        } else if err > 0.0 {
+            // Canvas too bright -> cool cyan-blue intensity
+            let t = ((err - 12.0) / 140.0).clamp(0.0, 1.0);
+            (
+                (28.0 + t * 24.0) as u8,
+                (55.0 + t * 145.0) as u8,
+                (110.0 + t * 145.0) as u8,
+            )
+        } else {
+            // Canvas too dark -> warm coral-red intensity
+            let t = ((-err - 12.0) / 140.0).clamp(0.0, 1.0);
+            (
+                (120.0 + t * 135.0) as u8,
+                (42.0 + t * 68.0) as u8,
+                (34.0 + t * 22.0) as u8,
+            )
+        };
+        out[o] = r;
+        out[o + 1] = g;
+        out[o + 2] = b;
+        out[o + 3] = 255;
+    }
+
+    let mae = if n > 0 {
+        (sum_abs / n as f64) as f32
+    } else {
+        0.0
+    };
+    (
+        RenderedFrame {
+            width: w,
+            height: h,
+            rgba: out,
+            region: canvas.region,
+        },
+        mae,
+    )
+}
+
+fn stitch_frames_horizontally(frames: &[RenderedFrame], gap: u32) -> RenderedFrame {
+    let h = frames.first().map(|f| f.height).unwrap_or(1);
+    let total_w: u32 =
+        frames.iter().map(|f| f.width).sum::<u32>() + gap * frames.len().saturating_sub(1) as u32;
+    let mut rgba = vec![44u8; (total_w * h * 4) as usize];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let mut x_off = 0u32;
+    for f in frames {
+        for y in 0..h.min(f.height) {
+            let src_start = (y * f.width * 4) as usize;
+            let src_end = src_start + (f.width * 4) as usize;
+            let dst_start = ((y * total_w + x_off) * 4) as usize;
+            let dst_end = dst_start + (f.width * 4) as usize;
+            rgba[dst_start..dst_end].copy_from_slice(&f.rgba[src_start..src_end]);
+        }
+        x_off += f.width + gap;
+    }
+    RenderedFrame {
+        width: total_w,
+        height: h,
+        rgba,
+        region: frames.first().map(|f| f.region).unwrap_or(GridBounds {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: GRID_WIDTH,
+            max_y: GRID_WIDTH,
+        }),
+    }
 }
 
 fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {

@@ -271,6 +271,7 @@ async fn paint_handler(
                     grid: req.grid,
                     rev: Some(receipt.rev),
                     layer: None,
+                    ..ViewOptions::default()
                 },
             )
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -384,6 +385,7 @@ async fn render_handler(
         grid: q.grid.unwrap_or(false),
         rev: q.rev,
         layer: q.layer,
+        ..ViewOptions::default()
     };
     let session = state.session.lock().await;
     let mut renderer = state.renderer.lock().await;

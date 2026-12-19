@@ -86,7 +86,7 @@ Global option: `--session <dir>` (`-s`, default `.remarkable-studio`).
 | :--- | :--- | :--- |
 | `serve` | `--profile`, `--orientation`, `--title`, `--port` | Runs the live local web viewer and REST/WebSocket API. |
 | `paint` | `--dsl`, `--file`, `--view none\|full\|auto\|crop:x,y,w,h`, `--grid`, `--max-dim`, `--out` | Applies a DSL batch to the live server or offline journal. |
-| `view` | `--mode`, `--grid`, `--max-dim`, `--rev`, `--layer`, `--output` | Renders a full, cropped, or historical timelapse PNG. |
+| `view` | `--mode`, `--grid`, `--max-dim`, `--rev`, `--layer`, `--compare`, `--grayscale`, `--diff`, `--output` | Renders a full, cropped, timelapse, or sight-size gridded reference comparison PNG (with optional luminance-error heatmap). |
 | `sample` | `x,y ...` | Eyedropper returning live composited `#rrggbb` colors. |
 | `undo` / `redo` | `[count]` | Steps backward or forward through the journal timeline. |
 | `export` | `--output`, `--rev` | Writes a valid native v6 `.rm` file. |

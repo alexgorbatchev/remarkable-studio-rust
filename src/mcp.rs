@@ -102,6 +102,7 @@ impl McpHandler {
                                 grid,
                                 rev: Some(receipt.rev),
                                 layer: None,
+                                ..ViewOptions::default()
                             },
                         )
                         .map_err(|e| e.to_string())?;
@@ -139,6 +140,15 @@ impl McpHandler {
                     .get("layer")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                let compare = args
+                    .get("compare")
+                    .and_then(Value::as_str)
+                    .map(std::path::PathBuf::from);
+                let grayscale = args
+                    .get("grayscale")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let diff = args.get("diff").and_then(Value::as_bool).unwrap_or(false);
 
                 let session = self.state.session.lock().await;
                 let mut renderer = self.state.renderer.lock().await;
@@ -151,11 +161,18 @@ impl McpHandler {
                             grid,
                             rev,
                             layer,
+                            compare,
+                            grayscale,
+                            diff,
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                let mae_suffix = rendered
+                    .luma_mae
+                    .map(|m| format!(" luma_mae={m:.2}"))
+                    .unwrap_or_default();
                 let summary = format!(
-                    "rev={} {}x{} region={:.0},{:.0},{:.0},{:.0}",
+                    "rev={} {}x{} region={:.0},{:.0},{:.0},{:.0}{mae_suffix}",
                     rendered.rev,
                     rendered.width,
                     rendered.height,
@@ -301,7 +318,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "studio_view",
-            "description": "Render a token-efficient PNG snapshot of the live canvas (full, auto-cropped to last edit, or explicit crop:x,y,w,h) with optional 0..1000 grid overlay.",
+            "description": "Render a token-efficient PNG snapshot of the live canvas (full, auto-cropped to last edit, or explicit crop:x,y,w,h) with optional 0..1000 grid overlay and sight-size reference comparison/diff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -309,7 +326,10 @@ fn tool_definitions() -> Value {
                     "grid": { "type": "boolean", "description": "Overlay numbered 0..1000 grid (default true)." },
                     "max_dim": { "type": "integer" },
                     "rev": { "type": "integer" },
-                    "layer": { "type": "string" }
+                    "layer": { "type": "string" },
+                    "compare": { "type": "string", "description": "Optional reference image path rendered side-by-side with matching coordinates." },
+                    "grayscale": { "type": "boolean", "description": "Desaturate the reference panel for monochrome value studies." },
+                    "diff": { "type": "boolean", "description": "Append a 3rd signed luminance-error heatmap panel (blue = too bright, red = too dark)." }
                 }
             }
         },
