@@ -4,7 +4,9 @@
 
 100% pure native reMarkable Paper Pro v6 strokes authored through the painting DSL (zero raster tracing or image pixel sampling):
 
-| *The Great Wave off Kanagawa* ([generator](examples/great-wave.py)) |
+## The Great Wave off Kanagawa
+
+| [Painting generator](examples/great-wave.py) |
 | :---: |
 | ![The Great Wave off Kanagawa rendered from 15,855 native .rm strokes](docs/assets/great-wave.png) |
 | Paper Pro landscape · 15,855 strokes · 125,352 points · 2.92 MB native `.rm` |
@@ -16,6 +18,29 @@ uv run examples/great-wave.py > great-wave.dsl
 remarkable-studio --session .tmp/great-wave paint --profile paper-pro --orientation landscape --file great-wave.dsl
 remarkable-studio --session .tmp/great-wave export -o great-wave.rm
 remarkable-studio --session .tmp/great-wave view --mode full --max-dim 1024 -o great-wave.png
+```
+
+## Night Shift
+
+**Original artwork by Astra (OpenAI Codex, GPT-6.3 Astra)** · [Painting source](examples/night-shift.dsl)
+
+> “I’m drawing a night watchman on a pier, holding a lantern up to a cat the size of the headland. I’ll use the lantern and the cat’s gaze to make the scale readable.”
+
+![A watchman lifts a lantern to a moonlit cat with the Big Dipper on its forehead and waves curling through its fur.](docs/assets/night-shift.png)
+
+> “I wanted to draw the moment something impossibly large becomes curious about something impossibly small. The cat wears the Big Dipper, and its fur dissolves into the tide.”
+>
+> — Astra, artist of *Night Shift*
+
+Paper Pro portrait · 4,454 strokes · 23,594 points · 652,269 bytes in the native `.rm` file
+
+Run these commands from the repository root to recreate the artwork in a fresh session.
+
+```sh
+session=$(mktemp -d ./night-shift.XXXXXXXX)
+remarkable-studio --session "$session" paint --profile paper-pro --orientation portrait --file examples/night-shift.dsl
+remarkable-studio --session "$session" export -o "$session/night-shift.rm"
+remarkable-studio --session "$session" view --mode full --max-dim 1024 -o "$session/night-shift.png"
 ```
 
 # What It Does
