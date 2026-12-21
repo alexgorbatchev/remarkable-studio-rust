@@ -62,10 +62,11 @@ Commands are separated by newlines or `;`. Lines starting with `# ` or text afte
 
 | Command | Syntax | Description |
 | :--- | :--- | :--- |
-| `use` | `use [tool] [#hex\|name] [w=<n>] [t=<0..1>] [p=<0..1>] [tol=<0..12>] [max_pts=<n>] [wp=<a:b[:c]>] [pp=<a:b[:c]>] [layer=<name>]` | Updates sticky brush state, simplification tolerance, point cap, and longitudinal width/pressure profiles. |
+| `use` | `use [tool] [#hex\|name] [w=<n>] [t=<0..1>] [p=<0..1>] [flat[=on\|off]] [tol=<0..12>] [max_pts=<n>] [wp=<a:b[:c]>] [pp=<a:b[:c]>] [layer=<name>]` | Updates sticky brush state, constant-ink `flat` mode, simplification tolerance, point cap, and longitudinal width/pressure profiles. |
 | `layer` | `layer <name> [show\|hide\|clear\|top\|bottom]` | Selects or manages named layers. |
-| `clip` / `unclip` | `clip x1,y1 x2,y2 [inset=auto\|<n>] \| clip poly x1,y1 ... [inset=auto\|<n>] \| clip off \| unclip` | Brush-aware geometric clipping boundary (`inset=auto` stops stroke edges flush inside the margin; `inset=0` clips centerlines). |
-| `stamp` | `stamp def <name> ... end` / `stamp <name> x,y [...]` / `stamp along <name[:w],...> x1,y1 ... [count=] [spacing=] [scale=] [scale_end=] [align=tangent\|upright] [warp=] [flip_alt]` | Reusable multi-stroke stamps placed individually or distributed along splines with tangent alignment, weighted variants, and coherent 2D warp registration. |
+| `clip` / `unclip` | `clip x1,y1 x2,y2 \| clip poly ... \| clip spline ... [inset=auto\|<n>] \| clip cut rect\|poly\|spline\|oval\|off \| unclip` | Brush-aware geometric clipping (rectangles, polygons, smooth closed splines) plus subtractive negative-space cutouts (`clip cut`). |
+| `union` | `union [overrides] [#c1] [#c2] [angle=<deg>] [outline=#hex] [ow=<n>] [res=<n>] [fill=off] ... end` | Merges overlapping `blob`, `poly`, `oval`, `rect`, `stamp`, `stamp along`, and `sub`/`cut` cavity shapes into a seamless compound silhouette with unified fill and crisp outer/hole ink outlines. |
+| `stamp` | `stamp def <name> ... end` / `stamp <name> x,y [...]` / `stamp along <name[:w],...> x1,y1 ... [count=] [spacing=] [sp_jitter=] [normal_jitter=] [rot_jitter=] [scale_jitter=] [scale=] [scale_end=] [align=tangent\|upright] [warp=] [flip_alt]` | Reusable multi-stroke stamps placed individually or distributed along splines with tangent alignment, weighted variants, variable-density jitter, and coherent 2D warp registration. |
 | `s` / `spline` | `s [overrides] x1,y1 x2,y2 [x3,y3 ...]` | Smooth Catmull-Rom curved brushstroke (miniature marks preserve viable dab geometry). |
 | `l` / `line` | `l [overrides] x1,y1 x2,y2 [...]` | Crisp straight polyline stroke. |
 | `dot` / `dab` | `dot [overrides] x,y [r=<n>]` | Short expressive dab (pupils, catchlights, stars). |
@@ -76,8 +77,9 @@ Commands are separated by newlines or `;`. Lines starting with `# ` or text afte
 | `poly` / `fill` | `poly [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>]` | Seamless painterly polygon fill (solid or 2-color gradient). |
 | `blob` / `shape` | `blob [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>] [outline=#hex] [ow=<n>]` | Smooth closed Catmull-Rom organic shape fill with optional crisp calligraphy ink outline. |
 | `hatch` / `shade` | `hatch [overrides] x1,y1 x2,y2 x3,y3 ... [spacing=<n>] [angle=<deg>] [cross=<deg>]` | Clipped directional or cross-hatched graphite/charcoal/ink tonal shading. |
-| `ribbon` / `band` | `ribbon [overrides] x1,y1 ... \| x1',y1' ... [#c2] [rows=<n>] [err=<n>] [outline=#hex] [ow=<n>]` | Variable-width tapered gradient band smoothly interpolated between two curvature-adaptive Catmull-Rom guide splines. |
-| `striate` / `flow` | `striate [overrides] x1,y1 ... \| x1',y1' ... [#c2] [count=<n>] [spacing=<n>] [err=<n>] [w0=<n>] [w1=<n>]` | Parallel curved flow/striation strokes interpolated between two curvature-adaptive guide splines with color ramp, width taper, and longitudinal `wp=`/`pp=` profiles. |
+| `grain` / `woodblock` | `grain [overrides] x1,y1 x2,y2 \| poly x1,y1 ... [#c2] [angle=<deg>] [density=<0..1>] [len=<min:max>] [tone=<0..1>] [seed=<n>]` | Native seeded woodblock grain texture with direction-aware broken fiber strokes and tonal variation. |
+| `ribbon` / `band` | `ribbon [overrides] x1,y1 ... \| x1',y1' ... [#c2] [rows=<n>] [err=<n>] [outline=#hex] [ow=<n>]` | Variable-width tapered gradient band smoothly interpolated between two local-chord-error-subdivided Catmull-Rom guide splines. |
+| `striate` / `flow` | `striate [overrides] x1,y1 ... \| x1',y1' ... [#c2] [count=<n>] [spacing=<n>] [err=<n>] [w0=<n>] [w1=<n>]` | Parallel curved flow/striation strokes interpolated between two local-chord-error-subdivided guide splines with color ramp, width taper, and longitudinal `wp=`/`pp=` profiles. |
 | `undo` / `redo` | `undo [n]` / `redo [n]` | Rolls back or re-applies `n` revisions. |
 
 Supported tools: `paintbrush` (`brush`/`pb`), `calligraphy` (`cal`), `pencil` (`pen`), `mechanical-pencil` (`mech`), `fineliner` (`fine`), `ballpoint` (`ball`), `marker`, `highlighter` (`hi`), `shader` (`sh`), `eraser` (`er`).

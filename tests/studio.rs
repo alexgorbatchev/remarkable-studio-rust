@@ -648,6 +648,188 @@ async fn mcp_protocol_and_offline_cli_commands_work_end_to_end() {
 }
 
 #[test]
+fn iteration3_union_subdivision_variable_stamps_flat_grain_and_cutouts() {
+    let space = GridSpace::new(CanvasProfile::PaperPro, Orientation::Landscape);
+
+    // 1. Compound silhouette union merges overlapping blobs + stamps + subtractive cavity with crisp outer + hole outlines and zero internal seam strokes
+    let merged = compile_dsl(
+        "stamp def lobe\n\
+         blob -20,0 0,-25 22,0 0,20\n\
+         end\n\
+         union #f7f4eb #dce5ee w=8 angle=15 outline=#15202e ow=3.2 res=1.5\n\
+           blob 200,200 280,170 360,210 340,290 240,300 180,260\n\
+           poly 300,200 420,190 430,280 310,290\n\
+           oval 440,240 48,40 rot=10\n\
+           rect 450,215 510,265\n\
+           stamp lobe 260,180 scale=1.2 rot=-15 warp=1.5 seed=7\n\
+           stamp along lobe:2 220,280 360,295 490,270 count=4 sp_jitter=0.4 normal_jitter=5 rot_jitter=12 scale_jitter=0.2 seed=9\n\
+           sub oval 320,245 24,20 rot=0\n\
+           sub rect 230,235 250,255\n\
+           sub poly 390,230 415,230 405,255\n\
+           sub blob 460,230 475,225 480,245 465,250\n\
+           sub stamp lobe 290,240 scale=0.4 seed=3\n\
+         end\n\
+         union #f7f4eb w=8 res=2.0\n\
+           oval 650,240 40,30\n\
+         end\n\
+         union fill=off outline=#15202e ow=2.5 res=2.0\n\
+           rect 740,200 820,270\n\
+         end\n",
+        space,
+        &BrushState::default(),
+        30,
+    )
+    .unwrap();
+    let outline_strokes: Vec<_> = merged
+        .strokes
+        .iter()
+        .filter(|s| s.stroke.line.tool.0 == rmscene::PenTool::CALLIGRAPHY.0)
+        .collect();
+    // Outer silhouette + interior cavities + outline-only rect
+    assert!(
+        outline_strokes.len() >= 3,
+        "expected outer + cavity + outline-only contours, got {}",
+        outline_strokes.len()
+    );
+    assert!(merged.strokes.len() > outline_strokes.len() + 10);
+
+    // 2. Local chord-error subdivision handles tight curling splines without a coarse ceiling
+    let tight = compile_dsl(
+        "use calligraphy #142d4c w=4 tol=0\n\
+         striate #142d4c #5d90b8 count=2 err=0.06 \
+           60,600 180,320 340,140 500,190 470,290 360,240 410,160 540,250 | \
+           140,640 260,390 400,220 530,260 490,340 390,290 440,220 580,300\n",
+        space,
+        &BrushState::default(),
+        31,
+    )
+    .unwrap();
+    assert!(tight.strokes[0].stroke.line.points.len() > 80);
+
+    // 3. Variable-density `stamp along` perturbs placement, normal offset, rotation & scale deterministically
+    let regular = compile_dsl(
+        "stamp def dotter\n\
+         l #15202e w=3 -8,0 8,0\n\
+         end\n\
+         stamp along dotter count=6 scale=1.0 align=tangent seed=42 100,300 500,300\n",
+        space,
+        &BrushState::default(),
+        32,
+    )
+    .unwrap();
+    let organic = compile_dsl(
+        "stamp def dotter\n\
+         l #15202e w=3 -8,0 8,0\n\
+         end\n\
+         stamp along dotter count=6 scale=1.0 sp_jitter=0.6 normal_jitter=18 rot_jitter=35 scale_jitter=0.4 align=tangent seed=42 100,300 500,300\n",
+        space,
+        &BrushState::default(),
+        32,
+    )
+    .unwrap();
+    assert_eq!(regular.strokes.len(), 6);
+    assert_eq!(organic.strokes.len(), 6);
+    let max_dy = organic
+        .strokes
+        .iter()
+        .zip(&regular.strokes)
+        .map(|(a, b)| (a.stroke.line.points[0].y - b.stroke.line.points[0].y).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_dy > 4.0,
+        "expected normal_jitter displacement, max_dy={max_dy}"
+    );
+
+    // 4. Explicit `flat` constant-ink mode eliminates taper & pressure variation
+    let flat_batch = compile_dsl(
+        "use fineliner #15202e w=5 p=0.9 flat tol=0\n\
+         l 100,100 900,100\n\
+         use flat=off\n\
+         s 100,200 500,220 900,200\n",
+        space,
+        &BrushState::default(),
+        33,
+    )
+    .unwrap();
+    let flat_pts = &flat_batch.strokes[0].stroke.line.points;
+    let first_w = flat_pts[0].width;
+    let first_p = flat_pts[0].pressure;
+    assert!(
+        flat_pts
+            .iter()
+            .all(|pt| pt.width == first_w && pt.pressure == first_p),
+        "flat mode must produce strictly uniform width & pressure"
+    );
+
+    // 5. Native woodblock `grain` texture (rect + poly, single-color & dual-color)
+    let grain_batch = compile_dsl(
+        "grain #c4b08e #9c8662 w=3 angle=3 density=0.65 len=30:110 tone=0.4 seed=77 50,40 950,240\n\
+         grain poly #b8a382 w=2.5 angle=-6 density=0.5 len=60 tone=0.3 seed=88 100,300 600,280 550,450 120,420\n",
+        space,
+        &BrushState::default(),
+        34,
+    )
+    .unwrap();
+    assert!(grain_batch.strokes.len() > 25);
+    assert!(
+        grain_batch
+            .strokes
+            .iter()
+            .all(|s| s.stroke.line.tool.0 == rmscene::PenTool::PENCIL_2.0)
+    );
+
+    // 6. Curved closed-spline clipping (`clip spline`) & subtractive negative-space cutouts (`clip cut`)
+    let cut_batch = compile_dsl(
+        "clip spline 100,100 900,100 900,650 100,650 inset=0\n\
+         clip cut rect 400,200 600,500\n\
+         clip cut oval 260,350 40,40 rot=0\n\
+         clip cut spline 700,300 760,300 760,400 700,400\n\
+         clip cut poly 800,300 840,300 820,400\n\
+         use paintbrush #142d4c w=8\n\
+         l 50,350 950,350\n\
+         clip cut off\n\
+         l 50,350 950,350\n",
+        space,
+        &BrushState::default(),
+        35,
+    )
+    .unwrap();
+    // First line sliced into 5 disjoint pieces around the 4 cutouts; second line (after clip cut off) is 1 continuous piece.
+    assert!(
+        cut_batch.strokes.len() >= 5,
+        "expected sliced stroke segments across cutouts, got {}",
+        cut_batch.strokes.len()
+    );
+
+    // Error paths for Iteration 3 syntax
+    for bad in [
+        "use flat=maybe",
+        "clip spline 0,0 100,100",
+        "clip cut",
+        "clip cut triangle 0,0 10,10 20,0",
+        "clip cut rect 0,0",
+        "clip cut poly 0,0 10,10",
+        "clip cut spline 0,0 10,10",
+        "clip cut oval 0,0",
+        "grain 0,0",
+        "grain poly 0,0 10,10",
+        "union #fff\nblob 0,0 10,0 5,10",
+        "union #fff\nend",
+        "union #fff\nsub\nend",
+        "union #fff\nblob 0,0 10,0\nend",
+        "union #fff\npoly 0,0 10,0\nend",
+        "union #fff\nrect 0,0\nend",
+        "union #fff\noval 0,0\nend",
+        "union #fff\nstamp missing 10,10\nend",
+    ] {
+        assert!(
+            compile_dsl(bad, space, &BrushState::default(), 99).is_err(),
+            "expected error for: {bad}"
+        );
+    }
+}
+
+#[test]
 fn iteration2_brush_inset_clip_adaptive_guides_stamp_along_coherent_warp_and_profiles() {
     let space = GridSpace::new(CanvasProfile::PaperPro, Orientation::Landscape);
 

@@ -51,6 +51,7 @@ pub mod mcp;
 pub mod render;
 pub mod server;
 pub mod session;
+pub(crate) mod union;
 
 pub use dsl::{
     BrushState, ClipInset, ClipRegion, CompiledBatch, GRID_WIDTH, GridBounds, GridSpace,
