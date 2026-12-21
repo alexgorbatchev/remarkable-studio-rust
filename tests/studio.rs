@@ -693,6 +693,48 @@ fn iteration3_union_subdivision_variable_stamps_flat_grain_and_cutouts() {
     );
     assert!(merged.strokes.len() > outline_strokes.len() + 10);
 
+    // Determinism check: identical union DSL produces identical stroke & point counts across runs
+    let merged_repeat = compile_dsl(
+        "stamp def lobe\n\
+         blob -20,0 0,-25 22,0 0,20\n\
+         end\n\
+         union #f7f4eb #dce5ee w=8 angle=15 outline=#15202e ow=3.2 res=1.5\n\
+           blob 200,200 280,170 360,210 340,290 240,300 180,260\n\
+           poly 300,200 420,190 430,280 310,290\n\
+           oval 440,240 48,40 rot=10\n\
+           rect 450,215 510,265\n\
+           stamp lobe 260,180 scale=1.2 rot=-15 warp=1.5 seed=7\n\
+           stamp along lobe:2 220,280 360,295 490,270 count=4 sp_jitter=0.4 normal_jitter=5 rot_jitter=12 scale_jitter=0.2 seed=9\n\
+           sub oval 320,245 24,20 rot=0\n\
+           sub rect 230,235 250,255\n\
+           sub poly 390,230 415,230 405,255\n\
+           sub blob 460,230 475,225 480,245 465,250\n\
+           sub stamp lobe 290,240 scale=0.4 seed=3\n\
+         end\n\
+         union #f7f4eb w=8 res=2.0\n\
+           oval 650,240 40,30\n\
+         end\n\
+         union fill=off outline=#15202e ow=2.5 res=2.0\n\
+           rect 740,200 820,270\n\
+         end\n",
+        space,
+        &BrushState::default(),
+        30,
+    )
+    .unwrap();
+    assert_eq!(merged.strokes.len(), merged_repeat.strokes.len());
+    let pts_a: usize = merged
+        .strokes
+        .iter()
+        .map(|s| s.stroke.line.points.len())
+        .sum();
+    let pts_b: usize = merged_repeat
+        .strokes
+        .iter()
+        .map(|s| s.stroke.line.points.len())
+        .sum();
+    assert_eq!(pts_a, pts_b);
+
     // 2. Local chord-error subdivision handles tight curling splines without a coarse ceiling
     let tight = compile_dsl(
         "use calligraphy #142d4c w=4 tol=0\n\

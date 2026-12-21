@@ -1,7 +1,7 @@
 //! Pure-Rust 2D boolean shape union, directional scanline filling, and integer-keyed
 //! marching-squares boundary contour extraction for seamless compound silhouettes.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use remarkable_ink::{Vec2, simplify_polyline_rdp};
 
@@ -218,7 +218,7 @@ fn extract_contours(
     res: f32,
 ) -> Vec<Vec<(f32, f32)>> {
     let at = |x: usize, y: usize| -> u8 { u8::from(mask[y * gw + x]) };
-    let mut adj: HashMap<(i32, i32), Vec<(i32, i32)>> = HashMap::new();
+    let mut adj: BTreeMap<(i32, i32), Vec<(i32, i32)>> = BTreeMap::new();
 
     for y in 0..gh.saturating_sub(1) {
         for x in 0..gw.saturating_sub(1) {
