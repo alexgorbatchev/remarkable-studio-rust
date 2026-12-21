@@ -10,8 +10,8 @@ use std::f32::consts::PI;
 use remarkable_ink::{
     BrushConfig, BrushTool, CanvasDimensions, CanvasProfile, DynamicsCurve, InkColor, JitterConfig,
     NamedColor, Orientation, Rgba, SeededRng, SynthesizedStroke, TaperEnvelope, Vec2,
-    decimate_synthesized_stroke, point_in_polygon, polyline_length, sample_catmull_rom,
-    simplify_synthesized_stroke,
+    decimate_synthesized_stroke, point_in_polygon, polyline_length, quantize_pressure,
+    quantize_width, sample_catmull_rom, simplify_synthesized_stroke,
 };
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +126,17 @@ pub enum ClipRegion {
     Poly(Vec<(f32, f32)>),
 }
 
+/// Inset mode for geometric clipping boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipInset {
+    /// Automatically inset by brush radius and pressure so stroke edges stop flush at the clip boundary.
+    #[default]
+    Auto,
+    /// Fixed inset in grid units (`0.0` clips centerlines directly).
+    Fixed(f32),
+}
+
 fn default_tolerance() -> f32 {
     0.35
 }
@@ -149,9 +160,18 @@ pub struct BrushState {
     /// Optional per-stroke maximum point cap (`max_pts=<n>`).
     #[serde(default)]
     pub max_points: Option<usize>,
+    /// Optional longitudinal width scale stops along each stroke (`wp=0.25:1.0:0.12`).
+    #[serde(default)]
+    pub width_profile: Option<Vec<f32>>,
+    /// Optional longitudinal pressure scale stops along each stroke (`pp=0.35:1.0:0.2`).
+    #[serde(default)]
+    pub pressure_profile: Option<Vec<f32>>,
     /// Optional active geometric clipping boundary (`clip` / `unclip`).
     #[serde(default)]
     pub clip: Option<ClipRegion>,
+    /// Brush-aware clip inset (`inset=auto` default, `inset=0` for centerline clipping).
+    #[serde(default)]
+    pub clip_inset: ClipInset,
     /// Reusable named compound stamps persisted across revisions (`stamp def <name> ... end`).
     #[serde(default)]
     pub stamps: BTreeMap<String, Vec<String>>,
@@ -168,7 +188,10 @@ impl Default for BrushState {
             layer: "main".to_string(),
             tolerance: default_tolerance(),
             max_points: None,
+            width_profile: None,
+            pressure_profile: None,
             clip: None,
+            clip_inset: ClipInset::Auto,
             stamps: BTreeMap::new(),
         }
     }
@@ -314,20 +337,26 @@ fn compile_dsl_inner(
                     if args.is_empty() {
                         return Err(Error::Dsl {
                             line: line_no,
-                            message: "clip expects x1,y1 x2,y2 | poly x1,y1 x2,y2 x3,y3 ... | off"
-                                .to_string(),
+                            message:
+                                "clip expects x1,y1 x2,y2 [inset=auto|<n>] | poly x1,y1 ... | off"
+                                    .to_string(),
                         });
                     }
                     if args[0].eq_ignore_ascii_case("off") || args[0].eq_ignore_ascii_case("none") {
                         state.clip = None;
                     } else if args[0].eq_ignore_ascii_case("poly") {
                         let mut verts = Vec::new();
+                        let mut inset = ClipInset::Auto;
                         for &tok in &args[1..] {
-                            let p = try_parse_point(tok).ok_or_else(|| Error::Dsl {
-                                line: line_no,
-                                message: format!("invalid clip polygon vertex '{tok}'"),
-                            })?;
-                            verts.push(p);
+                            if let Some(val) = tok.strip_prefix("inset=") {
+                                inset = parse_clip_inset(val, line_no)?;
+                            } else {
+                                let p = try_parse_point(tok).ok_or_else(|| Error::Dsl {
+                                    line: line_no,
+                                    message: format!("invalid clip polygon vertex '{tok}'"),
+                                })?;
+                                verts.push(p);
+                            }
                         }
                         if verts.len() < 3 {
                             return Err(Error::Dsl {
@@ -336,14 +365,20 @@ fn compile_dsl_inner(
                             });
                         }
                         state.clip = Some(ClipRegion::Poly(verts));
+                        state.clip_inset = inset;
                     } else {
                         let mut pts = Vec::new();
+                        let mut inset = ClipInset::Auto;
                         for &tok in args {
-                            let p = try_parse_point(tok).ok_or_else(|| Error::Dsl {
-                                line: line_no,
-                                message: format!("invalid clip corner '{tok}'"),
-                            })?;
-                            pts.push(p);
+                            if let Some(val) = tok.strip_prefix("inset=") {
+                                inset = parse_clip_inset(val, line_no)?;
+                            } else {
+                                let p = try_parse_point(tok).ok_or_else(|| Error::Dsl {
+                                    line: line_no,
+                                    message: format!("invalid clip corner '{tok}'"),
+                                })?;
+                                pts.push(p);
+                            }
                         }
                         if pts.len() < 2 {
                             return Err(Error::Dsl {
@@ -357,6 +392,7 @@ fn compile_dsl_inner(
                             max_x: pts[0].0.max(pts[1].0),
                             max_y: pts[0].1.max(pts[1].1),
                         }));
+                        state.clip_inset = inset;
                     }
                 }
                 "unclip" => {
@@ -366,7 +402,7 @@ fn compile_dsl_inner(
                     if args.is_empty() {
                         return Err(Error::Dsl {
                             line: line_no,
-                            message: "stamp requires 'def <name>' or '<name> x,y [options]'"
+                            message: "stamp requires 'def <name>', 'along <spec> ...', or '<name> x,y [options]'"
                                 .to_string(),
                         });
                     }
@@ -376,6 +412,20 @@ fn compile_dsl_inner(
                             message: "stamp def requires a stamp name".to_string(),
                         })?;
                         active_stamp_def = Some((name.to_string(), Vec::new(), line_no));
+                    } else if args[0].eq_ignore_ascii_case("along") {
+                        emit_stamp_along(
+                            &args[1..],
+                            state,
+                            space,
+                            line_no,
+                            salt,
+                            strokes,
+                            directives,
+                            bounds,
+                            undo_steps,
+                            redo_steps,
+                            depth + 1,
+                        )?;
                     } else {
                         emit_stamp_instance(
                             args,
@@ -658,6 +708,10 @@ fn apply_brush_tokens(tokens: &[&str], state: &mut BrushState, line_no: usize) -
                 })?;
                 state.max_points = Some(cap.max(2));
             }
+        } else if let Some(val) = tok.strip_prefix("wp=") {
+            state.width_profile = parse_profile_stops(val, line_no, "wp", 0.05, 2.5)?;
+        } else if let Some(val) = tok.strip_prefix("pp=") {
+            state.pressure_profile = parse_profile_stops(val, line_no, "pp", 0.05, 1.5)?;
         } else if tok.starts_with('#') {
             state.color = parse_hex_color(tok, line_no)?;
         } else if let Some(tool) = parse_tool(tok) {
@@ -816,6 +870,114 @@ fn expand_bounds(bounds: &mut Option<GridBounds>, x: f32, y: f32, pad: f32) {
     }
 }
 
+fn parse_clip_inset(val: &str, line_no: usize) -> Result<ClipInset> {
+    if val.eq_ignore_ascii_case("auto") {
+        Ok(ClipInset::Auto)
+    } else {
+        let v = parse_f32(val, line_no, "inset")?;
+        if v < 0.0 || v > 200.0 {
+            return Err(Error::Dsl {
+                line: line_no,
+                message: format!("clip inset '{val}' out of range (0..=200)"),
+            });
+        }
+        Ok(ClipInset::Fixed(v))
+    }
+}
+
+fn parse_profile_stops(
+    val: &str,
+    line_no: usize,
+    field: &str,
+    min_v: f32,
+    max_v: f32,
+) -> Result<Option<Vec<f32>>> {
+    if val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    let parts: Vec<f32> = val
+        .split(':')
+        .map(|p| Ok(parse_f32(p, line_no, field)?.clamp(min_v, max_v)))
+        .collect::<Result<Vec<_>>>()?;
+    if parts.len() < 2 || parts.len() > 8 {
+        return Err(Error::Dsl {
+            line: line_no,
+            message: format!("{field} expects 2..=8 colon-separated stops (e.g. 0.25:1.0:0.15)"),
+        });
+    }
+    Ok(Some(parts))
+}
+
+fn eval_profile(stops: &[f32], t: f32) -> f32 {
+    if stops.len() < 2 {
+        return stops.first().copied().unwrap_or(1.0);
+    }
+    let scaled = t.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+    let idx = (scaled.floor() as usize).min(stops.len() - 2);
+    let frac = scaled - idx as f32;
+    stops[idx] + (stops[idx + 1] - stops[idx]) * frac
+}
+
+fn inset_clip_region(region: &ClipRegion, inset: f32) -> Option<ClipRegion> {
+    if inset <= 0.01 {
+        return Some(region.clone());
+    }
+    match region {
+        ClipRegion::Rect(b) => {
+            let min_x = b.min_x + inset;
+            let max_x = b.max_x - inset;
+            let min_y = b.min_y + inset;
+            let max_y = b.max_y - inset;
+            if max_x <= min_x || max_y <= min_y {
+                None
+            } else {
+                Some(ClipRegion::Rect(GridBounds {
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                }))
+            }
+        }
+        ClipRegion::Poly(verts) => {
+            if verts.len() < 3 {
+                return None;
+            }
+            // Signed area determines winding so edge normals always point inward.
+            let mut area2 = 0.0_f32;
+            for i in 0..verts.len() {
+                let a = verts[i];
+                let b = verts[(i + 1) % verts.len()];
+                area2 += a.0 * b.1 - b.0 * a.1;
+            }
+            let sign = if area2 >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+            let mut out = Vec::with_capacity(verts.len());
+            for i in 0..verts.len() {
+                let prev = verts[(i + verts.len() - 1) % verts.len()];
+                let curr = verts[i];
+                let next = verts[(i + 1) % verts.len()];
+                let e1 = (curr.0 - prev.0, curr.1 - prev.1);
+                let e2 = (next.0 - curr.0, next.1 - curr.1);
+                let l1 = e1.0.hypot(e1.1).max(1e-5);
+                let l2 = e2.0.hypot(e2.1).max(1e-5);
+                let n1 = (-e1.1 / l1 * sign, e1.0 / l1 * sign);
+                let n2 = (-e2.1 / l2 * sign, e2.0 / l2 * sign);
+                let bx = n1.0 + n2.0;
+                let by = n1.1 + n2.1;
+                let bl = bx.hypot(by);
+                if bl > 1e-4 {
+                    let dot = (n1.0 * (bx / bl) + n1.1 * (by / bl)).max(0.35);
+                    let dist = (inset / dot).min(inset * 2.5);
+                    out.push((curr.0 + (bx / bl) * dist, curr.1 + (by / bl) * dist));
+                } else {
+                    out.push((curr.0 + n1.0 * inset, curr.1 + n1.1 * inset));
+                }
+            }
+            Some(ClipRegion::Poly(out))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_grid_strokes(
     grid_pts: &[(f32, f32)],
@@ -841,7 +1003,16 @@ fn emit_grid_strokes(
     };
 
     let segments = match state.clip.as_ref() {
-        Some(region) => clip_polyline(&dense, region),
+        Some(region) => {
+            let inset_grid = match state.clip_inset {
+                ClipInset::Auto => 0.5 * state.width * (0.62 + 0.38 * state.pressure),
+                ClipInset::Fixed(v) => v.max(0.0),
+            };
+            let Some(effective) = inset_clip_region(region, inset_grid) else {
+                return Ok(());
+            };
+            clip_polyline(&dense, &effective)
+        }
         None => vec![dense],
     };
 
@@ -1103,6 +1274,31 @@ fn synthesize_grid_stroke(
         .seed(next_salt(salt));
 
     let mut stroke = config.synthesize_polyline(space.profile, &poly, next_salt(salt))?;
+
+    // Apply optional longitudinal width/pressure profiles before simplification so dynamics are preserved.
+    if !is_miniature && (state.width_profile.is_some() || state.pressure_profile.is_some()) {
+        let n = stroke.line.points.len();
+        if n >= 2 {
+            let mut cum = Vec::with_capacity(n);
+            cum.push(0.0_f32);
+            for w in stroke.line.points.windows(2) {
+                let d = (w[1].x - w[0].x).hypot(w[1].y - w[0].y);
+                cum.push(cum.last().copied().unwrap_or(0.0) + d);
+            }
+            let total = cum.last().copied().unwrap_or(1.0).max(1e-4);
+            for (i, pt) in stroke.line.points.iter_mut().enumerate() {
+                let u = cum[i] / total;
+                if let Some(wp) = state.width_profile.as_deref() {
+                    let scale = eval_profile(wp, u);
+                    pt.width = quantize_width((width_native * scale).clamp(0.6, 120.0));
+                }
+                if let Some(pp) = state.pressure_profile.as_deref() {
+                    let scale = eval_profile(pp, u);
+                    pt.pressure = quantize_pressure((state.pressure * scale).clamp(0.05, 1.0));
+                }
+            }
+        }
+    }
 
     // Curvature-preserving point simplification slashes redundant points on straight sweeps/hatches.
     if !is_miniature && state.tolerance > 0.0 && stroke.line.points.len() > 6 {
@@ -1747,11 +1943,66 @@ fn emit_hatch_fill(
     Ok(())
 }
 
+type GridCurve = Vec<(f32, f32)>;
+
+/// Computes a curvature-adaptive uniform sample count for a pair of Catmull-Rom guide splines
+/// given maximum geometric chord error `max_err` (in grid units).
+fn adaptive_guide_samples(
+    ctrl_a: &[(f32, f32)],
+    ctrl_b: &[(f32, f32)],
+    max_err: f32,
+) -> Result<(GridCurve, GridCurve)> {
+    let err = max_err.clamp(0.05, 8.0);
+    let fine_step = (err * 3.0).clamp(1.2, 6.0);
+    let measure = |ctrl: &[(f32, f32)]| -> Result<(f32, f32)> {
+        let dense: Vec<(f32, f32)> = if ctrl.len() >= 3 {
+            let v: Vec<Vec2> = ctrl.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+            sample_catmull_rom(&v, false, 0.5, fine_step)?
+                .into_iter()
+                .map(|p| (p.x, p.y))
+                .collect()
+        } else {
+            ctrl.to_vec()
+        };
+        let mut len = 0.0_f32;
+        let mut turn = 0.0_f32;
+        let mut prev_dir: Option<(f32, f32)> = None;
+        for w in dense.windows(2) {
+            let dx = w[1].0 - w[0].0;
+            let dy = w[1].1 - w[0].1;
+            let seg = dx.hypot(dy);
+            if seg < 1e-4 {
+                continue;
+            }
+            len += seg;
+            let dir = (dx / seg, dy / seg);
+            if let Some(pd) = prev_dir {
+                let dot = (pd.0 * dir.0 + pd.1 * dir.1).clamp(-1.0, 1.0);
+                turn += dot.acos();
+            }
+            prev_dir = Some(dir);
+        }
+        Ok((len, turn))
+    };
+
+    let (la, ta) = measure(ctrl_a)?;
+    let (lb, tb) = measure(ctrl_b)?;
+    let max_len = la.max(lb);
+    let max_turn = ta.max(tb);
+    let from_len = (max_len / (err * 24.0).max(4.0)).ceil() as usize;
+    let from_turn = (max_turn / (err * 0.14).max(0.035)).ceil() as usize;
+    let count = (from_len + from_turn).clamp(24, 160);
+
+    let ga = sample_guide_uniform(ctrl_a, count)?;
+    let gb = sample_guide_uniform(ctrl_b, count)?;
+    Ok((ga, gb))
+}
+
 /// Samples a guide spline uniformly into `count` arc-length-parameterized grid points.
 fn sample_guide_uniform(ctrl: &[(f32, f32)], count: usize) -> Result<Vec<(f32, f32)>> {
     let dense: Vec<(f32, f32)> = if ctrl.len() >= 3 {
         let vec2s: Vec<Vec2> = ctrl.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
-        sample_catmull_rom(&vec2s, false, 0.5, 4.0)?
+        sample_catmull_rom(&vec2s, false, 0.5, 2.5)?
             .into_iter()
             .map(|v| (v.x, v.y))
             .collect()
@@ -1788,7 +2039,7 @@ fn sample_guide_uniform(ctrl: &[(f32, f32)], count: usize) -> Result<Vec<(f32, f
 }
 
 /// Smooth variable-width tapered ribbon fill between two Catmull-Rom guide splines
-/// (`ribbon [overrides] x1,y1 ... | x1',y1' ... [#c2] [rows=<n>] [outline=#hex] [ow=<n>]`).
+/// (`ribbon [overrides] x1,y1 ... | x1',y1' ... [#c2] [rows=<n>] [err=<n>] [outline=#hex] [ow=<n>]`).
 fn emit_ribbon_fill(
     args: &[&str],
     base_state: &BrushState,
@@ -1803,6 +2054,7 @@ fn emit_ribbon_fill(
     let mut side_b = Vec::new();
     let mut colors = Vec::new();
     let mut explicit_rows: Option<usize> = None;
+    let mut max_err = 0.35_f32;
     let mut outline_color: Option<InkColor> = None;
     let mut outline_width: Option<f32> = None;
     let mut in_b = false;
@@ -1815,6 +2067,8 @@ fn emit_ribbon_fill(
                 line: line_no,
                 message: format!("invalid rows '{val}'"),
             })?);
+        } else if let Some(val) = tok.strip_prefix("err=") {
+            max_err = parse_f32(val, line_no, "err")?.clamp(0.05, 8.0);
         } else if let Some(val) = tok
             .strip_prefix("outline=")
             .or_else(|| tok.strip_prefix("o="))
@@ -1852,9 +2106,7 @@ fn emit_ribbon_fill(
         });
     }
 
-    let samples = 36usize;
-    let ga = sample_guide_uniform(&side_a, samples)?;
-    let gb = sample_guide_uniform(&side_b, samples)?;
+    let (ga, gb) = adaptive_guide_samples(&side_a, &side_b, max_err)?;
     let max_sep = ga
         .iter()
         .zip(&gb)
@@ -1900,7 +2152,7 @@ fn emit_ribbon_fill(
 }
 
 /// Parallel curved flow / striation strokes interpolated between two Catmull-Rom guide splines
-/// (`striate [overrides] x1,y1 ... | x1',y1' ... [#c2] [count=<n>] [spacing=<n>] [w0=<n>] [w1=<n>]`).
+/// (`striate [overrides] x1,y1 ... | x1',y1' ... [#c2] [count=<n>] [spacing=<n>] [err=<n>] [w0=<n>] [w1=<n>]`).
 fn emit_striate_strokes(
     args: &[&str],
     base_state: &BrushState,
@@ -1916,6 +2168,7 @@ fn emit_striate_strokes(
     let mut colors = Vec::new();
     let mut explicit_count: Option<usize> = None;
     let mut spacing: Option<f32> = None;
+    let mut max_err = 0.35_f32;
     let mut w0: Option<f32> = None;
     let mut w1: Option<f32> = None;
     let mut in_b = false;
@@ -1936,6 +2189,8 @@ fn emit_striate_strokes(
             .or_else(|| tok.strip_prefix("sp="))
         {
             spacing = Some(parse_f32(val, line_no, "spacing")?.clamp(1.5, 120.0));
+        } else if let Some(val) = tok.strip_prefix("err=") {
+            max_err = parse_f32(val, line_no, "err")?.clamp(0.05, 8.0);
         } else if let Some(val) = tok.strip_prefix("w0=") {
             w0 = Some(parse_f32(val, line_no, "w0")?.clamp(0.5, 120.0));
         } else if let Some(val) = tok.strip_prefix("w1=") {
@@ -1961,9 +2216,8 @@ fn emit_striate_strokes(
         });
     }
 
-    let samples = 36usize;
-    let ga = sample_guide_uniform(&side_a, samples)?;
-    let gb = sample_guide_uniform(&side_b, samples)?;
+    let (ga, gb) = adaptive_guide_samples(&side_a, &side_b, max_err)?;
+    let samples = ga.len().max(1);
     let mean_sep = ga
         .iter()
         .zip(&gb)
@@ -2010,8 +2264,279 @@ fn emit_striate_strokes(
     Ok(())
 }
 
-/// Places a previously defined compound stamp with affine transform and optional seeded jitter
-/// (`stamp <name> x,y [scale=<n>] [sx=<n>] [sy=<n>] [rot=<deg>] [flipx] [flipy] [jitter=<n>] [seed=<n>] [overrides]`).
+/// Evaluates a smooth coherent low-frequency 2D displacement field keyed strictly by local
+/// stamp coordinates `(lx, ly)` and `seed`, preserving exact registration between matching
+/// fill and outline vertices while varying silhouettes organically.
+fn coherent_warp(lx: f32, ly: f32, seed: u64, amp: f32) -> (f32, f32) {
+    if amp <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut rng = SeededRng::new(seed ^ 0x517C_C1B7_2722_0A95);
+    let p1 = rng.next_f32() * 2.0 * PI;
+    let p2 = rng.next_f32() * 2.0 * PI;
+    let p3 = rng.next_f32() * 2.0 * PI;
+    let p4 = rng.next_f32() * 2.0 * PI;
+    let dx = (0.65 * (lx * 0.055 + ly * 0.032 + p1).sin()
+        + 0.35 * (lx * 0.095 - ly * 0.072 + p2).cos())
+        * amp;
+    let dy = (0.65 * (lx * 0.036 - ly * 0.058 + p3).cos()
+        + 0.35 * (lx * 0.078 + ly * 0.092 + p4).sin())
+        * amp;
+    (dx, dy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_and_emit_stamp(
+    body: &[String],
+    mut local: BrushState,
+    tx: f32,
+    ty: f32,
+    sx: f32,
+    sy: f32,
+    rot_deg: f32,
+    flip_x: bool,
+    flip_y: bool,
+    warp: f32,
+    seed: u64,
+    space: GridSpace,
+    salt: &mut u64,
+    strokes: &mut Vec<LayeredStroke>,
+    directives: &mut Vec<LayerDirective>,
+    bounds: &mut Option<GridBounds>,
+    undo_steps: &mut usize,
+    redo_steps: &mut usize,
+    depth: usize,
+) -> Result<()> {
+    let fx = if flip_x { -sx } else { sx };
+    let fy = if flip_y { -sy } else { sy };
+    let avg_scale = 0.5 * (sx.abs() + sy.abs());
+    let rad = rot_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+
+    let mut expanded_lines = Vec::with_capacity(body.len());
+    for stmt in body {
+        let mut out_tokens = Vec::new();
+        for tok in stmt.split_whitespace() {
+            if let Some((lx, ly)) = try_parse_point(tok) {
+                let (wx, wy) = coherent_warp(lx, ly, seed, warp);
+                let px = (lx + wx) * fx;
+                let py = (ly + wy) * fy;
+                let rx = px * cos_a - py * sin_a;
+                let ry = px * sin_a + py * cos_a;
+                out_tokens.push(format!("{:.2},{:.2}", tx + rx, ty + ry));
+            } else if let Some(val) = tok.strip_prefix("w=")
+                && let Ok(w) = val.parse::<f32>()
+            {
+                out_tokens.push(format!("w={:.2}", (w * avg_scale).clamp(0.5, 300.0)));
+            } else if let Some(val) = tok.strip_prefix("ow=")
+                && let Ok(ow) = val.parse::<f32>()
+            {
+                out_tokens.push(format!("ow={:.2}", (ow * avg_scale).clamp(0.8, 40.0)));
+            } else if let Some(val) = tok.strip_prefix("r=")
+                && let Ok(r) = val.parse::<f32>()
+            {
+                out_tokens.push(format!("r={:.2}", (r * avg_scale).max(0.4)));
+            } else {
+                out_tokens.push(tok.to_string());
+            }
+        }
+        expanded_lines.push(out_tokens.join(" "));
+    }
+
+    let expanded = expanded_lines.join("\n");
+    compile_dsl_inner(
+        &expanded, space, &mut local, salt, strokes, directives, bounds, undo_steps, redo_steps,
+        depth,
+    )
+}
+
+/// Distributes weighted compound stamps along a Catmull-Rom guide spline with tangent alignment
+/// (`stamp along <name[:w],...> x1,y1 x2,y2 ... [count=<n>] [spacing=<n>] [scale=<n>] [scale_end=<n>] [rot=<deg>] [align=tangent|upright] [warp=<n>] [seed=<n>] [flip_alt]`).
+#[allow(clippy::too_many_arguments)]
+fn emit_stamp_along(
+    args: &[&str],
+    base_state: &BrushState,
+    space: GridSpace,
+    line_no: usize,
+    salt: &mut u64,
+    strokes: &mut Vec<LayeredStroke>,
+    directives: &mut Vec<LayerDirective>,
+    bounds: &mut Option<GridBounds>,
+    undo_steps: &mut usize,
+    redo_steps: &mut usize,
+    depth: usize,
+) -> Result<()> {
+    let spec = args.first().copied().ok_or_else(|| Error::Dsl {
+        line: line_no,
+        message: "stamp along requires stamp name(s) and at least two x,y points".to_string(),
+    })?;
+
+    let mut variants: Vec<(Vec<String>, f32)> = Vec::new();
+    let mut weight_sum = 0.0_f32;
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, weight) = if let Some((n, w)) = part.split_once(':') {
+            (n.trim(), parse_f32(w.trim(), line_no, "weight")?.max(0.01))
+        } else {
+            (part, 1.0_f32)
+        };
+        let body = base_state
+            .stamps
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Dsl {
+                line: line_no,
+                message: format!("unknown stamp '{name}'"),
+            })?;
+        weight_sum += weight;
+        variants.push((body, weight));
+    }
+    if variants.is_empty() {
+        return Err(Error::Dsl {
+            line: line_no,
+            message: "stamp along requires at least one valid stamp name".to_string(),
+        });
+    }
+
+    let mut local = base_state.clone();
+    let mut ctrl = Vec::new();
+    let mut explicit_count: Option<usize> = None;
+    let mut spacing: Option<f32> = None;
+    let mut scale_start = 1.0_f32;
+    let mut scale_end: Option<f32> = None;
+    let mut rot_offset = 0.0_f32;
+    let mut tangent_align = true;
+    let mut flip_alt = false;
+    let mut warp = 0.0_f32;
+    let mut explicit_seed: Option<u64> = None;
+
+    for &tok in &args[1..] {
+        if let Some(val) = tok
+            .strip_prefix("count=")
+            .or_else(|| tok.strip_prefix("n="))
+        {
+            explicit_count = Some(val.parse::<usize>().map_err(|_| Error::Dsl {
+                line: line_no,
+                message: format!("invalid count '{val}'"),
+            })?);
+        } else if let Some(val) = tok
+            .strip_prefix("spacing=")
+            .or_else(|| tok.strip_prefix("sp="))
+        {
+            spacing = Some(parse_f32(val, line_no, "spacing")?.clamp(2.0, 400.0));
+        } else if let Some(val) = tok
+            .strip_prefix("scale=")
+            .or_else(|| tok.strip_prefix("sc="))
+        {
+            scale_start = parse_f32(val, line_no, "scale")?.clamp(0.05, 20.0);
+        } else if let Some(val) = tok.strip_prefix("scale_end=") {
+            scale_end = Some(parse_f32(val, line_no, "scale_end")?.clamp(0.05, 20.0));
+        } else if let Some(val) = tok.strip_prefix("rot=").or_else(|| tok.strip_prefix("a=")) {
+            rot_offset = parse_f32(val, line_no, "rot")?;
+        } else if let Some(val) = tok.strip_prefix("align=") {
+            match val.to_ascii_lowercase().as_str() {
+                "tangent" => tangent_align = true,
+                "upright" | "none" => tangent_align = false,
+                _ => {
+                    return Err(Error::Dsl {
+                        line: line_no,
+                        message: format!("invalid align '{val}' (expected tangent|upright)"),
+                    });
+                }
+            }
+        } else if tok.eq_ignore_ascii_case("flip_alt") {
+            flip_alt = true;
+        } else if let Some(val) = tok
+            .strip_prefix("warp=")
+            .or_else(|| tok.strip_prefix("jitter="))
+            .or_else(|| tok.strip_prefix("j="))
+        {
+            warp = parse_f32(val, line_no, "warp")?.clamp(0.0, 40.0);
+        } else if let Some(val) = tok.strip_prefix("seed=") {
+            explicit_seed = Some(val.parse::<u64>().map_err(|_| Error::Dsl {
+                line: line_no,
+                message: format!("invalid seed '{val}'"),
+            })?);
+        } else if let Some(p) = try_parse_point(tok) {
+            ctrl.push(p);
+        } else {
+            apply_brush_tokens(&[tok], &mut local, line_no)?;
+        }
+    }
+
+    if ctrl.len() < 2 {
+        return Err(Error::Dsl {
+            line: line_no,
+            message: "stamp along requires at least two x,y spline points".to_string(),
+        });
+    }
+
+    let probe = sample_guide_uniform(&ctrl, 48)?;
+    let path_len: f32 = probe
+        .windows(2)
+        .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
+        .sum();
+    let count = explicit_count
+        .unwrap_or_else(|| {
+            let sp = spacing.unwrap_or(28.0);
+            ((path_len / sp).round() as usize + 1).clamp(2, 120)
+        })
+        .clamp(2, 160);
+
+    let anchors = sample_guide_uniform(&ctrl, count)?;
+    let end_s = scale_end.unwrap_or(scale_start);
+    let mut rng = SeededRng::new(explicit_seed.unwrap_or_else(|| next_salt(salt)));
+
+    for (i, &(tx, ty)) in anchors.iter().enumerate() {
+        let t = i as f32 / (anchors.len() - 1).max(1) as f32;
+        let sc = scale_start + (end_s - scale_start) * t;
+        let angle = if tangent_align {
+            let prev = anchors[i.saturating_sub(1)];
+            let next = anchors[(i + 1).min(anchors.len() - 1)];
+            (next.1 - prev.1).atan2(next.0 - prev.0).to_degrees() + rot_offset
+        } else {
+            rot_offset
+        };
+        let mut pick = rng.next_f32() * weight_sum;
+        let mut chosen = &variants[0].0;
+        for (body, w) in &variants {
+            pick -= *w;
+            if pick <= 0.0 {
+                chosen = body;
+                break;
+            }
+        }
+        let inst_seed = rng.next_u64();
+        expand_and_emit_stamp(
+            chosen,
+            local.clone(),
+            tx,
+            ty,
+            sc,
+            sc,
+            angle,
+            flip_alt && i % 2 == 1,
+            false,
+            warp,
+            inst_seed,
+            space,
+            salt,
+            strokes,
+            directives,
+            bounds,
+            undo_steps,
+            redo_steps,
+            depth,
+        )?;
+    }
+    Ok(())
+}
+
+/// Places a previously defined compound stamp with affine transform and coherent warp
+/// (`stamp <name> x,y [scale=<n>] [sx=<n>] [sy=<n>] [rot=<deg>] [flipx] [flipy] [warp=<n>|jitter=<n>] [seed=<n>] [overrides]`).
 #[allow(clippy::too_many_arguments)]
 fn emit_stamp_instance(
     args: &[&str],
@@ -2043,7 +2568,7 @@ fn emit_stamp_instance(
     let mut rot_deg = 0.0_f32;
     let mut flip_x = false;
     let mut flip_y = false;
-    let mut jitter = 0.0_f32;
+    let mut warp = 0.0_f32;
     let mut explicit_seed: Option<u64> = None;
 
     for &tok in &args[1..] {
@@ -2065,10 +2590,11 @@ fn emit_stamp_instance(
         } else if tok.eq_ignore_ascii_case("flipy") {
             flip_y = true;
         } else if let Some(val) = tok
-            .strip_prefix("jitter=")
+            .strip_prefix("warp=")
+            .or_else(|| tok.strip_prefix("jitter="))
             .or_else(|| tok.strip_prefix("j="))
         {
-            jitter = parse_f32(val, line_no, "jitter")?.clamp(0.0, 40.0);
+            warp = parse_f32(val, line_no, "warp")?.clamp(0.0, 40.0);
         } else if let Some(val) = tok.strip_prefix("seed=") {
             explicit_seed = Some(val.parse::<u64>().map_err(|_| Error::Dsl {
                 line: line_no,
@@ -2086,55 +2612,9 @@ fn emit_stamp_instance(
         message: format!("stamp '{name}' requires placement coordinate x,y"),
     })?;
 
-    let fx = if flip_x { -sx } else { sx };
-    let fy = if flip_y { -sy } else { sy };
-    let avg_scale = 0.5 * (sx.abs() + sy.abs());
-    let rad = rot_deg.to_radians();
-    let (cos_a, sin_a) = (rad.cos(), rad.sin());
-    let mut rng = SeededRng::new(explicit_seed.unwrap_or_else(|| next_salt(salt)));
-
-    let mut expanded_lines = Vec::with_capacity(body.len());
-    for stmt in &body {
-        let mut out_tokens = Vec::new();
-        for tok in stmt.split_whitespace() {
-            if let Some((lx, ly)) = try_parse_point(tok) {
-                let px = lx * fx;
-                let py = ly * fy;
-                let rx = px * cos_a - py * sin_a;
-                let ry = px * sin_a + py * cos_a;
-                let jx = if jitter > 0.0 {
-                    (rng.next_f32() - 0.5) * 2.0 * jitter
-                } else {
-                    0.0
-                };
-                let jy = if jitter > 0.0 {
-                    (rng.next_f32() - 0.5) * 2.0 * jitter
-                } else {
-                    0.0
-                };
-                out_tokens.push(format!("{:.2},{:.2}", tx + rx + jx, ty + ry + jy));
-            } else if let Some(val) = tok.strip_prefix("w=")
-                && let Ok(w) = val.parse::<f32>()
-            {
-                out_tokens.push(format!("w={:.2}", (w * avg_scale).clamp(0.5, 300.0)));
-            } else if let Some(val) = tok.strip_prefix("ow=")
-                && let Ok(ow) = val.parse::<f32>()
-            {
-                out_tokens.push(format!("ow={:.2}", (ow * avg_scale).clamp(0.8, 40.0)));
-            } else if let Some(val) = tok.strip_prefix("r=")
-                && let Ok(r) = val.parse::<f32>()
-            {
-                out_tokens.push(format!("r={:.2}", (r * avg_scale).max(0.4)));
-            } else {
-                out_tokens.push(tok.to_string());
-            }
-        }
-        expanded_lines.push(out_tokens.join(" "));
-    }
-
-    let expanded = expanded_lines.join("\n");
-    compile_dsl_inner(
-        &expanded, space, &mut local, salt, strokes, directives, bounds, undo_steps, redo_steps,
-        depth,
+    let seed = explicit_seed.unwrap_or_else(|| next_salt(salt));
+    expand_and_emit_stamp(
+        &body, local, tx, ty, sx, sy, rot_deg, flip_x, flip_y, warp, seed, space, salt, strokes,
+        directives, bounds, undo_steps, redo_steps, depth,
     )
 }

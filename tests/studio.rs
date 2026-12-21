@@ -385,7 +385,7 @@ async fn live_server_http_websocket_and_remote_cli_roundtrip() {
 
     let st_out = run_cli(Cli {
         session: dir.clone(),
-        command: Command::Status,
+        command: Command::Status { exact: false },
     })
     .await
     .unwrap();
@@ -630,13 +630,142 @@ async fn mcp_protocol_and_offline_cli_commands_work_end_to_end() {
     .await
     .unwrap();
     let status_txt = run_cli(Cli {
-        session: off_dir,
-        command: Command::Status,
+        session: off_dir.clone(),
+        command: Command::Status { exact: false },
     })
     .await
     .unwrap();
     assert!(status_txt.contains("rev: 1"));
     assert!(status_txt.contains(" bytes"));
+
+    let exact_txt = run_cli(Cli {
+        session: off_dir,
+        command: Command::Status { exact: true },
+    })
+    .await
+    .unwrap();
+    assert!(exact_txt.contains("exact="));
+}
+
+#[test]
+fn iteration2_brush_inset_clip_adaptive_guides_stamp_along_coherent_warp_and_profiles() {
+    let space = GridSpace::new(CanvasProfile::PaperPro, Orientation::Landscape);
+
+    // 1. Brush-aware clip inset keeps wide stroke centerlines strictly inside boundary by half brush radius
+    let inset_batch = compile_dsl(
+        "clip 100,100 900,650 inset=auto\n\
+         use paintbrush #142d4c w=40 p=1.0\n\
+         l 0,300 1000,300\n\
+         clip poly 150,150 850,150 850,600 150,600 inset=10\n\
+         l 0,300 1000,300\n\
+         clip 100,100 900,650 inset=0\n\
+         l 0,300 1000,300\n",
+        space,
+        &BrushState::default(),
+        10,
+    )
+    .unwrap();
+    assert_eq!(inset_batch.strokes.len(), 3);
+    // Stroke 0 (inset=auto, w=40 -> inset=20 -> min_x=120) starts strictly right of stroke 2 (inset=0 -> min_x=100)
+    let x_auto = inset_batch.strokes[0].stroke.line.points[0].x;
+    let x_zero = inset_batch.strokes[2].stroke.line.points[0].x;
+    assert!(
+        x_auto > x_zero + 20.0,
+        "expected brush inset: auto={x_auto}, zero={x_zero}"
+    );
+
+    // 2. Curvature-adaptive guide sampling (tighter err= yields finer vertex density)
+    let coarse = compile_dsl(
+        "use paintbrush w=6 tol=0\n\
+         striate #142d4c #5d90b8 count=3 err=2.0 80,620 220,300 420,120 560,220 | 180,660 320,420 480,260 600,340\n",
+        space,
+        &BrushState::default(),
+        11,
+    )
+    .unwrap();
+    let fine = compile_dsl(
+        "use paintbrush w=6 tol=0\n\
+         striate #142d4c #5d90b8 count=3 err=0.15 80,620 220,300 420,120 560,220 | 180,660 320,420 480,260 600,340\n",
+        space,
+        &BrushState::default(),
+        11,
+    )
+    .unwrap();
+    let pts_coarse: usize = coarse
+        .strokes
+        .iter()
+        .map(|s| s.stroke.line.points.len())
+        .sum();
+    let pts_fine: usize = fine
+        .strokes
+        .iter()
+        .map(|s| s.stroke.line.points.len())
+        .sum();
+    assert!(pts_fine >= pts_coarse);
+
+    // 3. Longitudinal width & pressure profiles (`wp=` and `pp=`) vary width from narrow start -> wide mid -> sharp tip
+    let profiled = compile_dsl(
+        "use calligraphy #15202e w=10 p=0.9 tol=0 wp=0.25:1.4:0.15 pp=0.4:1.0:0.25\n\
+         s 100,400 300,300 500,340 700,260\n",
+        space,
+        &BrushState::default(),
+        12,
+    )
+    .unwrap();
+    let pts = &profiled.strokes[0].stroke.line.points;
+    let mid_w = pts[pts.len() / 2].width;
+    let tip_w = pts.last().unwrap().width;
+    assert!(
+        mid_w > tip_w * 2,
+        "expected wide belly & pointed tip: mid={mid_w}, tip={tip_w}"
+    );
+
+    // 4. Coherent stamp warp keeps identical local vertices locked in registration across fill & outline
+    let warped = compile_dsl(
+        "stamp def locked\n\
+         l #f7f4eb w=6 0,0 20,-10 35,5\n\
+         l #15202e w=2 0,0 20,-10 35,5\n\
+         end\n\
+         stamp locked 400,300 warp=5.0 seed=42\n",
+        space,
+        &BrushState::default(),
+        13,
+    )
+    .unwrap();
+    assert_eq!(warped.strokes.len(), 2);
+    let p_fill = warped.strokes[0].stroke.line.points[0];
+    let p_ink = warped.strokes[1].stroke.line.points[0];
+    assert!((p_fill.x - p_ink.x).abs() < 0.05 && (p_fill.y - p_ink.y).abs() < 0.05);
+
+    // 5. `stamp along` distributes weighted variants with tangent alignment, scale interpolation & flip_alt
+    let along = compile_dsl(
+        "stamp def claw_a\n\
+         blob #f7f4eb outline=#15202e ow=2 -10,4 0,-12 10,4\n\
+         end\n\
+         stamp def claw_b\n\
+         dot #f7f4eb 0,0 r=3\n\
+         end\n\
+         stamp along claw_a:3,claw_b:1 count=7 scale=1.2 scale_end=0.6 align=tangent warp=2.0 flip_alt seed=99 120,400 260,220 440,180 560,260\n",
+        space,
+        &BrushState::default(),
+        14,
+    )
+    .unwrap();
+    assert!(along.strokes.len() >= 7);
+
+    // Error paths for new syntax
+    for bad in [
+        "clip 0,0 100,100 inset=-5",
+        "use wp=0.5",
+        "stamp along",
+        "stamp along missing 0,0 100,100",
+        "stamp along claw_a align=diagonal 0,0 100,100",
+    ] {
+        assert!(
+            compile_dsl(bad, space, &BrushState::default(), 99).is_err(),
+            "expected error for: {bad}"
+        );
+    }
 }
 
 #[test]

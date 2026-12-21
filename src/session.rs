@@ -43,6 +43,8 @@ pub struct SessionStatus {
     pub total_strokes: usize,
     pub total_points: usize,
     pub estimated_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_bytes: Option<usize>,
     pub active_layer: String,
     pub layers: Vec<LayerSummary>,
     pub last_bounds: Option<GridBounds>,
@@ -401,10 +403,18 @@ impl StudioSession {
             total_strokes,
             total_points,
             estimated_bytes,
+            exact_bytes: None,
             active_layer: snap.brush.layer.clone(),
             layers,
             last_bounds: snap.bounds,
         }
+    }
+
+    /// Returns session status populated with the exact serialized v6 `.rm` byte size.
+    pub fn status_exact(&self) -> Result<SessionStatus> {
+        let mut st = self.status();
+        st.exact_bytes = Some(self.to_rm_bytes()?.len());
+        Ok(st)
     }
 }
 

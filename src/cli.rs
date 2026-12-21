@@ -168,7 +168,11 @@ pub enum Command {
         rev: Option<usize>,
     },
     /// Print session status, live viewer URL (if running), and layer summary.
-    Status,
+    Status {
+        /// Serialize the active revision to report the exact v6 `.rm` byte count.
+        #[arg(long)]
+        exact: bool,
+    },
     /// Run a standard MCP JSON-RPC 2.0 server over stdio with a live browser viewer.
     Mcp {
         /// Hardware canvas profile (used when initializing a new session).
@@ -407,17 +411,25 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
                 bytes.len()
             ))
         }
-        Command::Status => {
+        Command::Status { exact } => {
             let live_url = probe_live_server(&session_dir).await;
             let session = StudioSession::open(&session_dir)?;
-            let st = session.status();
+            let st = if exact {
+                session.status_exact()?
+            } else {
+                session.status()
+            };
+            let byte_text = match st.exact_bytes {
+                Some(exact_b) => format!("exact={exact_b} bytes (~{} est)", st.estimated_bytes),
+                None => format!("~{} bytes", st.estimated_bytes),
+            };
             let mut lines = vec![
                 format!("title: {}", st.title),
                 format!("profile: {:?} ({:?})", st.profile, st.orientation),
                 format!("grid: {:.0}x{:.1}", st.grid_width, st.grid_height),
                 format!(
-                    "rev: {} (redo={}) strokes={} points={} ~{} bytes",
-                    st.rev, st.max_redo, st.total_strokes, st.total_points, st.estimated_bytes
+                    "rev: {} (redo={}) strokes={} points={} {byte_text}",
+                    st.rev, st.max_redo, st.total_strokes, st.total_points
                 ),
                 format!("active_layer: {}", st.active_layer),
             ];

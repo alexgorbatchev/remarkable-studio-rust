@@ -53,8 +53,8 @@ pub mod server;
 pub mod session;
 
 pub use dsl::{
-    BrushState, ClipRegion, CompiledBatch, GRID_WIDTH, GridBounds, GridSpace, LayerDirective,
-    LayeredStroke, compile_dsl, parse_hex_color,
+    BrushState, ClipInset, ClipRegion, CompiledBatch, GRID_WIDTH, GridBounds, GridSpace,
+    LayerDirective, LayeredStroke, compile_dsl, parse_hex_color,
 };
 pub use error::{Error, Result};
 pub use journal::{Journal, JournalEntry, SessionMeta};

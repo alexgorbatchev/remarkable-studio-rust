@@ -62,10 +62,10 @@ Commands are separated by newlines or `;`. Lines starting with `# ` or text afte
 
 | Command | Syntax | Description |
 | :--- | :--- | :--- |
-| `use` | `use [tool] [#hex\|name] [w=<n>] [t=<0..1>] [p=<0..1>] [tol=<0..12>] [max_pts=<n>] [layer=<name>]` | Updates sticky brush state, simplification tolerance, and optional point cap. |
+| `use` | `use [tool] [#hex\|name] [w=<n>] [t=<0..1>] [p=<0..1>] [tol=<0..12>] [max_pts=<n>] [wp=<a:b[:c]>] [pp=<a:b[:c]>] [layer=<name>]` | Updates sticky brush state, simplification tolerance, point cap, and longitudinal width/pressure profiles. |
 | `layer` | `layer <name> [show\|hide\|clear\|top\|bottom]` | Selects or manages named layers. |
-| `clip` / `unclip` | `clip x1,y1 x2,y2 \| clip poly x1,y1 ... \| clip off \| unclip` | Clips all subsequent strokes cleanly to a rectangle or arbitrary polygon before export. |
-| `stamp` | `stamp def <name> ... end` / `stamp <name> x,y [scale=<n>] [sx=<n>] [sy=<n>] [rot=<deg>] [flipx] [flipy] [jitter=<n>] [seed=<n>]` | Defines and instantiates reusable multi-stroke organic stamps with affine transform and seeded variation. |
+| `clip` / `unclip` | `clip x1,y1 x2,y2 [inset=auto\|<n>] \| clip poly x1,y1 ... [inset=auto\|<n>] \| clip off \| unclip` | Brush-aware geometric clipping boundary (`inset=auto` stops stroke edges flush inside the margin; `inset=0` clips centerlines). |
+| `stamp` | `stamp def <name> ... end` / `stamp <name> x,y [...]` / `stamp along <name[:w],...> x1,y1 ... [count=] [spacing=] [scale=] [scale_end=] [align=tangent\|upright] [warp=] [flip_alt]` | Reusable multi-stroke stamps placed individually or distributed along splines with tangent alignment, weighted variants, and coherent 2D warp registration. |
 | `s` / `spline` | `s [overrides] x1,y1 x2,y2 [x3,y3 ...]` | Smooth Catmull-Rom curved brushstroke (miniature marks preserve viable dab geometry). |
 | `l` / `line` | `l [overrides] x1,y1 x2,y2 [...]` | Crisp straight polyline stroke. |
 | `dot` / `dab` | `dot [overrides] x,y [r=<n>]` | Short expressive dab (pupils, catchlights, stars). |
@@ -76,8 +76,8 @@ Commands are separated by newlines or `;`. Lines starting with `# ` or text afte
 | `poly` / `fill` | `poly [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>]` | Seamless painterly polygon fill (solid or 2-color gradient). |
 | `blob` / `shape` | `blob [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>] [outline=#hex] [ow=<n>]` | Smooth closed Catmull-Rom organic shape fill with optional crisp calligraphy ink outline. |
 | `hatch` / `shade` | `hatch [overrides] x1,y1 x2,y2 x3,y3 ... [spacing=<n>] [angle=<deg>] [cross=<deg>]` | Clipped directional or cross-hatched graphite/charcoal/ink tonal shading. |
-| `ribbon` / `band` | `ribbon [overrides] x1,y1 ... \| x1',y1' ... [#c2] [rows=<n>] [outline=#hex] [ow=<n>]` | Variable-width tapered gradient band smoothly interpolated between two Catmull-Rom guide splines. |
-| `striate` / `flow` | `striate [overrides] x1,y1 ... \| x1',y1' ... [#c2] [count=<n>] [spacing=<n>] [w0=<n>] [w1=<n>]` | Parallel curved flow/striation strokes interpolated between two guide splines with color ramp and width taper. |
+| `ribbon` / `band` | `ribbon [overrides] x1,y1 ... \| x1',y1' ... [#c2] [rows=<n>] [err=<n>] [outline=#hex] [ow=<n>]` | Variable-width tapered gradient band smoothly interpolated between two curvature-adaptive Catmull-Rom guide splines. |
+| `striate` / `flow` | `striate [overrides] x1,y1 ... \| x1',y1' ... [#c2] [count=<n>] [spacing=<n>] [err=<n>] [w0=<n>] [w1=<n>]` | Parallel curved flow/striation strokes interpolated between two curvature-adaptive guide splines with color ramp, width taper, and longitudinal `wp=`/`pp=` profiles. |
 | `undo` / `redo` | `undo [n]` / `redo [n]` | Rolls back or re-applies `n` revisions. |
 
 Supported tools: `paintbrush` (`brush`/`pb`), `calligraphy` (`cal`), `pencil` (`pen`), `mechanical-pencil` (`mech`), `fineliner` (`fine`), `ballpoint` (`ball`), `marker`, `highlighter` (`hi`), `shader` (`sh`), `eraser` (`er`).
@@ -94,5 +94,5 @@ Global option: `--session <dir>` (`-s`, default `.remarkable-studio`).
 | `sample` | `x,y ...` | Eyedropper returning live composited `#rrggbb` colors. |
 | `undo` / `redo` | `[count]` | Steps backward or forward through the journal timeline. |
 | `export` | `--output`, `--rev` | Writes a valid native v6 `.rm` file. |
-| `status` | — | Prints live viewer URL, revision, layer counts, and byte estimate. |
+| `status` | `--exact` | Prints live viewer URL, revision, layer counts, estimated bytes, and optional exact serialized `.rm` bytes. |
 | `mcp` | `--profile`, `--orientation`, `--title`, `--port` | Runs the MCP JSON-RPC 2.0 server over stdio with a live viewer. |

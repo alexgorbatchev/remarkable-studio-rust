@@ -246,8 +246,14 @@ impl McpHandler {
                 }))
             }
             "studio_status" => {
+                let exact = args.get("exact").and_then(Value::as_bool).unwrap_or(false);
                 let session = self.state.session.lock().await;
-                let mut val = serde_json::to_value(session.status()).map_err(|e| e.to_string())?;
+                let st = if exact {
+                    session.status_exact().map_err(|e| e.to_string())?
+                } else {
+                    session.status()
+                };
+                let mut val = serde_json::to_value(st).map_err(|e| e.to_string())?;
                 if let Some(url) = &self.viewer_url
                     && let Some(obj) = val.as_object_mut()
                 {
@@ -380,7 +386,12 @@ fn tool_definitions() -> Value {
         {
             "name": "studio_status",
             "description": "Return compact canvas status, live browser viewer URL, layers, and stroke/byte counts.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "exact": { "type": "boolean", "description": "Serialize the active revision to include exact_bytes." }
+                }
+            }
         },
         {
             "name": "studio_export",
