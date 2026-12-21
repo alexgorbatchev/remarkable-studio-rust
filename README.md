@@ -6,18 +6,50 @@
 
 ## The Great Wave off Kanagawa
 
-| [Painting generator](examples/great-wave.py) |
+| [Painting generator](examples/great-wave.py) · [Download The Great Wave (.rm)](docs/assets/great-wave.rm?raw=true) |
 | :---: |
 | ![The Great Wave off Kanagawa rendered from 15,855 native .rm strokes](docs/assets/great-wave.png) |
-| Paper Pro landscape · 15,855 strokes · 125,352 points · 2.92 MB native `.rm` |
+| Paper Pro landscape · 15,855 strokes · 125,352 points · 2,922,347 bytes |
 
 Reproduce it locally:
 
 ```sh
-uv run examples/great-wave.py > great-wave.dsl
-remarkable-studio --session .tmp/great-wave paint --profile paper-pro --orientation landscape --file great-wave.dsl
-remarkable-studio --session .tmp/great-wave export -o great-wave.rm
-remarkable-studio --session .tmp/great-wave view --mode full --max-dim 1024 -o great-wave.png
+uv run examples/great-wave.py > .tmp/great-wave.dsl
+remarkable-studio --session .tmp/great-wave paint --profile paper-pro --orientation landscape --file .tmp/great-wave.dsl
+remarkable-studio --session .tmp/great-wave export -o .tmp/great-wave.rm
+remarkable-studio --session .tmp/great-wave view --mode full --max-dim 1024 -o .tmp/great-wave.png
+```
+
+## Twilight Kyoto
+
+| [Painting generator](examples/twilight-kyoto.py) · [Download Twilight Kyoto (.rm)](docs/assets/twilight-kyoto.rm?raw=true) |
+| :---: |
+| ![Twilight Kyoto shin-hanga rendered from 22,522 native .rm strokes](docs/assets/twilight-kyoto.png) |
+| Paper Pro portrait · 22,522 strokes · 116,453 points · 3,296,784 bytes |
+
+Reproduce it locally:
+
+```sh
+python3 examples/twilight-kyoto.py > .tmp/twilight-kyoto.dsl
+remarkable-studio --session .tmp/twilight-kyoto paint --profile paper-pro --orientation portrait --file .tmp/twilight-kyoto.dsl
+remarkable-studio --session .tmp/twilight-kyoto export -o .tmp/twilight-kyoto.rm
+remarkable-studio --session .tmp/twilight-kyoto view --mode full --max-dim 1024 -o .tmp/twilight-kyoto.png
+```
+
+## Mona Lisa
+
+| [Painting source](examples/mona-lisa.dsl) · [Download Mona Lisa (.rm)](docs/assets/mona-lisa.rm?raw=true) |
+| :---: |
+| ![Full-color Mona Lisa rendered from 17,083 native .rm strokes](docs/assets/mona-lisa.png) |
+| Paper Pro portrait · 17,083 strokes · 104,594 points · 2,721,090 bytes |
+
+Reproduce it locally:
+
+```sh
+remarkable-studio --session .tmp/mona-lisa paint --profile paper-pro --orientation portrait --file examples/mona-lisa.dsl
+remarkable-studio --session .tmp/mona-lisa export -o .tmp/mona-lisa.rm
+remarkable-studio --session .tmp/mona-lisa view --mode full --max-dim 1024 -o .tmp/mona-lisa.png
+cmp .tmp/mona-lisa.rm docs/assets/mona-lisa.rm
 ```
 
 ## Night Shift
@@ -43,6 +75,22 @@ remarkable-studio --session "$session" export -o "$session/night-shift.rm"
 remarkable-studio --session "$session" view --mode full --max-dim 1024 -o "$session/night-shift.png"
 cmp "$session/night-shift.rm" docs/assets/night-shift.rm
 cmp "$session/night-shift.png" docs/assets/night-shift.png
+```
+
+## Push Showcase Pages to a reMarkable Device
+
+Test any showcase `.rm` directly on hardware using `remarkable`:
+
+```sh
+# Landscape notebook (The Great Wave)
+remarkable doc create --title "Studio Showcase - Landscape" --pages 1 --orientation landscape --evidence .tmp/showcase-landscape.json
+remarkable doc push "Studio Showcase - Landscape" docs/assets/great-wave.rm --page 0 --replace
+
+# Portrait notebook (Twilight Kyoto, Mona Lisa, Night Shift)
+remarkable doc create --title "Studio Showcase - Portrait" --pages 3 --orientation portrait --evidence .tmp/showcase-portrait.json
+remarkable doc push "Studio Showcase - Portrait" docs/assets/twilight-kyoto.rm --page 0 --replace
+remarkable doc push "Studio Showcase - Portrait" docs/assets/mona-lisa.rm --page 1 --replace
+remarkable doc push "Studio Showcase - Portrait" docs/assets/night-shift.rm --page 2 --replace
 ```
 
 # What It Does
