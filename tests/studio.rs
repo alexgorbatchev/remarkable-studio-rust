@@ -546,6 +546,7 @@ async fn mcp_protocol_and_offline_cli_commands_work_end_to_end() {
             compare: None,
             grayscale: false,
             diff: false,
+            sheet: None,
             output: view_png.clone(),
         },
     })
@@ -565,6 +566,7 @@ async fn mcp_protocol_and_offline_cli_commands_work_end_to_end() {
             compare: Some(off_png.clone()),
             grayscale: true,
             diff: true,
+            sheet: None,
             output: cmp_png.clone(),
         },
     })
@@ -572,6 +574,27 @@ async fn mcp_protocol_and_offline_cli_commands_work_end_to_end() {
     .unwrap();
     assert!(cmp_png.exists());
     assert!(cmp_out.contains("luma_mae="));
+
+    let sheet_png = tmp.path().join("view-sheet.png");
+    let sheet_out = run_cli(Cli {
+        session: off_dir.clone(),
+        command: Command::View {
+            mode: "full".to_string(),
+            grid: true,
+            max_dim: Some(160),
+            rev: Some(1),
+            layer: None,
+            compare: None,
+            grayscale: false,
+            diff: false,
+            sheet: Some("full;center:250,250,500,500;auto;crop:0,0,400,400".to_string()),
+            output: sheet_png.clone(),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(sheet_png.exists());
+    assert!(sheet_out.contains("rev=1"));
 
     let sample_out = run_cli(Cli {
         session: off_dir.clone(),
@@ -613,6 +636,151 @@ async fn mcp_protocol_and_offline_cli_commands_work_end_to_end() {
     .await
     .unwrap();
     assert!(status_txt.contains("rev: 1"));
+    assert!(status_txt.contains(" bytes"));
+}
+
+#[test]
+fn iteration1_adaptive_sampling_clipping_ribbons_striations_stamps_and_miniatures() {
+    let space = GridSpace::new(CanvasProfile::PaperPro, Orientation::Landscape);
+
+    // 1. Adaptive point sampling & simplification slashes straight gradient points vs tol=0
+    let unsimplified = compile_dsl(
+        "use paintbrush w=24 tol=0\ngrad 0,0 1000,200 #1a3050 #e8d5b0 rows=12\n",
+        space,
+        &BrushState::default(),
+        1,
+    )
+    .unwrap();
+    let simplified = compile_dsl(
+        "use paintbrush w=24 tol=0.5\ngrad 0,0 1000,200 #1a3050 #e8d5b0 rows=12\n",
+        space,
+        &BrushState::default(),
+        1,
+    )
+    .unwrap();
+    let pts_raw: usize = unsimplified
+        .strokes
+        .iter()
+        .map(|s| s.stroke.line.points.len())
+        .sum();
+    let pts_simp: usize = simplified
+        .strokes
+        .iter()
+        .map(|s| s.stroke.line.points.len())
+        .sum();
+    assert!(
+        pts_simp * 2 < pts_raw,
+        "expected >50% point reduction on straight grad: raw={pts_raw}, simp={pts_simp}"
+    );
+
+    // Explicit max_pts cap enforces per-stroke ceiling
+    let capped = compile_dsl(
+        "use paintbrush w=10 tol=0 max_pts=6\ns 0,100 300,200 600,100 950,250\n",
+        space,
+        &BrushState::default(),
+        2,
+    )
+    .unwrap();
+    assert!(capped.strokes[0].stroke.line.points.len() <= 6);
+
+    // 2. Reliable miniature 2-point calligraphy marks always emit valid non-empty geometry
+    let mini = compile_dsl(
+        "use calligraphy #111111 w=2.2 p=0.95 t=0.2\nl 400,300 400.6,300.4\nl 410,300 410,300\n",
+        space,
+        &BrushState::default(),
+        3,
+    )
+    .unwrap();
+    assert_eq!(mini.strokes.len(), 2);
+    for s in &mini.strokes {
+        assert!(s.stroke.line.points.len() >= 3);
+        assert!(s.stroke.line.points.iter().all(|p| p.width > 0));
+    }
+
+    // 3. Rectangular & polygonal native clipping prevents bleed outside margins
+    let clipped_rect = compile_dsl(
+        "clip 100,100 900,650\n\
+         use paintbrush #1b3a63 w=12\n\
+         l 0,300 1000,300\n\
+         l 0,20 1000,20\n\
+         clip poly 200,100 800,100 800,600 200,600\n\
+         s 50,350 500,250 950,350\n\
+         unclip\n\
+         l 10,10 990,10\n",
+        space,
+        &BrushState::default(),
+        4,
+    )
+    .unwrap();
+    // Line at y=20 was completely outside clip rect -> dropped, leaving 3 emitted strokes
+    assert_eq!(clipped_rect.strokes.len(), 3);
+    let min_x_native = space.to_native(99.0, 300.0).x;
+    let max_x_native = space.to_native(901.0, 300.0).x;
+    for pt in &clipped_rect.strokes[0].stroke.line.points {
+        assert!(pt.x >= min_x_native - 2.0 && pt.x <= max_x_native + 2.0);
+    }
+
+    // 4. Tapered ribbon & parallel striation primitives between two splines
+    let wave = compile_dsl(
+        "use paintbrush w=8 layer=wave\n\
+         ribbon #142d4c #5d90b8 rows=8 outline=#111824 ow=3.5 100,500 260,260 520,180 | 160,640 360,420 560,320\n\
+         striate #e8f1f5 #366996 count=6 w0=2.0 w1=5.0 100,500 260,260 520,180 | 160,640 360,420 560,320\n",
+        space,
+        &BrushState::default(),
+        5,
+    )
+    .unwrap();
+    // 8 ribbon fill rows + 2 outlines + 6 striations = 16 strokes
+    assert_eq!(wave.strokes.len(), 16);
+
+    // 5. Reusable named compound stamps with scale, rotation, flip, jitter, and persistence across batches
+    let def_batch = compile_dsl(
+        "stamp def foam_claw\n\
+         blob #f7f4eb #b2c8d8 outline=#15202e ow=2.2 -18,6 -8,-14 14,-10 18,8 0,12\n\
+         dot #f7f4eb 12,-18 r=2.5\n\
+         end\n\
+         stamp foam_claw 300,200 scale=1.2 rot=25 jitter=1.5 seed=7\n",
+        space,
+        &BrushState::default(),
+        6,
+    )
+    .unwrap();
+    assert!(def_batch.final_state.stamps.contains_key("foam_claw"));
+    assert!(!def_batch.strokes.is_empty());
+
+    // Reuse persisted stamp in a subsequent batch with flipx/flipy + sx/sy
+    let reuse_batch = compile_dsl(
+        "stamp foam_claw 450,240 sx=0.8 sy=1.1 flipx flipy rot=-15\n",
+        space,
+        &def_batch.final_state,
+        7,
+    )
+    .unwrap();
+    assert!(!reuse_batch.strokes.is_empty());
+
+    // Error paths for new commands
+    for bad in [
+        "clip",
+        "clip 10,10",
+        "clip poly 10,10 20,20",
+        "ribbon 10,10 20,20",
+        "striate 10,10 | 20,20",
+        "stamp",
+        "stamp def",
+        "stamp def empty_one\nend",
+        "stamp def unclosed\nl 0,0 10,10",
+        "stamp missing 100,100",
+        "end",
+    ] {
+        assert!(
+            compile_dsl(bad, space, &BrushState::default(), 99).is_err(),
+            "expected error for: {bad}"
+        );
+    }
+
+    // SheetTile error paths
+    assert!(remarkable_studio::SheetTile::parse_spec("").is_err());
+    assert!(remarkable_studio::SheetTile::parse_spec("badtile").is_err());
 }
 
 #[test]

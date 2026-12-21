@@ -11,7 +11,7 @@ use remarkable_ink::{CanvasProfile, Orientation};
 use crate::error::{Error, Result};
 use crate::mcp::{McpHandler, run_mcp_stdio};
 use crate::render::{
-    DEFAULT_CROP_MAX_DIM, DEFAULT_FULL_MAX_DIM, StudioRenderer, ViewMode, ViewOptions,
+    DEFAULT_CROP_MAX_DIM, DEFAULT_FULL_MAX_DIM, SheetTile, StudioRenderer, ViewMode, ViewOptions,
 };
 use crate::server::{
     PaintRequest, probe_live_server, remote_paint, remote_undo_redo, spawn_server,
@@ -135,6 +135,9 @@ pub enum Command {
         /// Include a 3rd signed luminance-error heatmap panel (blue = too bright, red = too dark) with `--compare`.
         #[arg(long)]
         diff: bool,
+        /// Multi-crop contact sheet spec (semicolon-separated tiles, e.g. `full;crest:180,40,380,320;fuji:500,360,260,210`).
+        #[arg(long)]
+        sheet: Option<String>,
         /// Destination PNG path.
         #[arg(long, short = 'o')]
         output: PathBuf,
@@ -296,28 +299,41 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
             compare,
             grayscale,
             diff,
+            sheet,
             output,
         } => {
-            let parsed_mode = ViewMode::parse(&mode)?;
-            let default_dim = match parsed_mode {
-                ViewMode::Full => DEFAULT_FULL_MAX_DIM,
-                ViewMode::Auto | ViewMode::Crop(_) => DEFAULT_CROP_MAX_DIM,
-            };
             let session = StudioSession::open(&session_dir)?;
             let mut renderer = StudioRenderer::new();
-            let rendered = renderer.render_view(
-                &session,
-                &ViewOptions {
-                    mode: parsed_mode,
-                    max_dim: max_dim.unwrap_or(default_dim),
+            let rendered = if let Some(spec) = sheet.as_deref() {
+                let tiles = SheetTile::parse_spec(spec)?;
+                renderer.render_contact_sheet(
+                    &session,
+                    &tiles,
+                    max_dim.unwrap_or(DEFAULT_CROP_MAX_DIM),
                     grid,
                     rev,
-                    layer,
-                    compare,
-                    grayscale,
-                    diff,
-                },
-            )?;
+                    layer.as_deref(),
+                )?
+            } else {
+                let parsed_mode = ViewMode::parse(&mode)?;
+                let default_dim = match parsed_mode {
+                    ViewMode::Full => DEFAULT_FULL_MAX_DIM,
+                    ViewMode::Auto | ViewMode::Crop(_) => DEFAULT_CROP_MAX_DIM,
+                };
+                renderer.render_view(
+                    &session,
+                    &ViewOptions {
+                        mode: parsed_mode,
+                        max_dim: max_dim.unwrap_or(default_dim),
+                        grid,
+                        rev,
+                        layer,
+                        compare,
+                        grayscale,
+                        diff,
+                    },
+                )?
+            };
             if let Some(parent) = output.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -410,8 +426,8 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
             }
             for layer in st.layers {
                 lines.push(format!(
-                    "layer {}: visible={} strokes={} points={}",
-                    layer.name, layer.visible, layer.strokes, layer.points
+                    "layer {}: visible={} strokes={} points={} ~{} bytes",
+                    layer.name, layer.visible, layer.strokes, layer.points, layer.estimated_bytes
                 ));
             }
             Ok(lines.join("\n"))

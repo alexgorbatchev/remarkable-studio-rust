@@ -69,6 +69,66 @@ impl ViewMode {
     }
 }
 
+/// One named tile inside a multi-crop contact sheet (`view --sheet`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetTile {
+    pub label: String,
+    pub mode: ViewMode,
+}
+
+impl SheetTile {
+    /// Parses a semicolon-separated sheet specification such as
+    /// `full;crest:180,40,380,320;fuji:500,360,260,210`.
+    pub fn parse_spec(spec: &str) -> Result<Vec<Self>> {
+        let mut tiles = Vec::new();
+        for raw in spec.split(';') {
+            let entry = raw.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let lower = entry.to_ascii_lowercase();
+            if lower == "full" {
+                tiles.push(Self {
+                    label: "full".to_string(),
+                    mode: ViewMode::Full,
+                });
+            } else if lower == "auto" {
+                tiles.push(Self {
+                    label: "auto".to_string(),
+                    mode: ViewMode::Auto,
+                });
+            } else if let Some((label, coords)) = entry.split_once(':') {
+                let label = label.trim();
+                let mode_str = if label.eq_ignore_ascii_case("crop") {
+                    entry.to_string()
+                } else {
+                    format!("crop:{}", coords.trim())
+                };
+                let mode = ViewMode::parse(&mode_str)?;
+                let tile_label = if label.is_empty() || label.eq_ignore_ascii_case("crop") {
+                    coords.trim().to_string()
+                } else {
+                    label.to_string()
+                };
+                tiles.push(Self {
+                    label: tile_label,
+                    mode,
+                });
+            } else {
+                return Err(Error::InvalidArgument(format!(
+                    "invalid sheet tile '{entry}' (expected full, auto, or name:x,y,w,h)"
+                )));
+            }
+        }
+        if tiles.is_empty() {
+            return Err(Error::InvalidArgument(
+                "sheet spec requires at least one tile".to_string(),
+            ));
+        }
+        Ok(tiles)
+    }
+}
+
 /// Options controlling rendered studio previews.
 #[derive(Clone, Debug)]
 pub struct ViewOptions {
@@ -223,6 +283,104 @@ impl StudioRenderer {
             region: final_frame.region,
             png,
             luma_mae,
+        })
+    }
+
+    /// Renders a labelled multi-tile contact sheet (e.g. full + detail crops) in a single PNG.
+    pub fn render_contact_sheet(
+        &mut self,
+        session: &StudioSession,
+        tiles: &[SheetTile],
+        tile_max_dim: u32,
+        grid: bool,
+        rev: Option<usize>,
+        layer: Option<&str>,
+    ) -> Result<ViewOutput> {
+        if tiles.is_empty() {
+            return Err(Error::InvalidArgument(
+                "contact sheet requires at least one tile".to_string(),
+            ));
+        }
+        let target_rev = rev.unwrap_or_else(|| session.rev());
+        let space = session.space();
+        let full_region = GridBounds {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: GRID_WIDTH,
+            max_y: space.grid_height,
+        };
+        let dim = tile_max_dim.clamp(96, 1200);
+        let mut rendered_tiles: Vec<RenderedFrame> = Vec::with_capacity(tiles.len());
+        let mut cell_w = 1u32;
+        let mut cell_h = 1u32;
+
+        for tile in tiles {
+            let region = match tile.mode {
+                ViewMode::Full => full_region,
+                ViewMode::Auto => session
+                    .last_bounds()
+                    .map(|b| pad_auto_bounds(b, space.grid_height))
+                    .unwrap_or(full_region),
+                ViewMode::Crop(b) => b.clamp(space.grid_height),
+            };
+            let mut frame = render_region_rgba(session, target_rev, region, dim, layer)?;
+            if grid {
+                draw_grid_overlay(&mut frame);
+            }
+            let badge = tile.label.to_ascii_uppercase();
+            let bw = (badge.len() as i32) * 4 + 4;
+            let lx = (frame.width as i32 - bw - 3).max(2);
+            draw_label(
+                &mut frame,
+                lx,
+                3,
+                &badge,
+                [18, 24, 34, 225],
+                [246, 244, 238, 255],
+            );
+            cell_w = cell_w.max(frame.width);
+            cell_h = cell_h.max(frame.height);
+            rendered_tiles.push(frame);
+        }
+
+        let cols = if rendered_tiles.len() <= 1 {
+            1
+        } else if rendered_tiles.len() <= 4 {
+            2
+        } else {
+            3
+        };
+        let rows = rendered_tiles.len().div_ceil(cols);
+        let gap = 6u32;
+        let out_w = (cols as u32) * cell_w + gap * (cols as u32 - 1);
+        let out_h = (rows as u32) * cell_h + gap * (rows as u32 - 1);
+        let mut rgba = vec![34u8; (out_w * out_h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+
+        for (idx, frame) in rendered_tiles.iter().enumerate() {
+            let col = (idx % cols) as u32;
+            let row = (idx / cols) as u32;
+            let ox = col * (cell_w + gap) + (cell_w - frame.width) / 2;
+            let oy = row * (cell_h + gap) + (cell_h - frame.height) / 2;
+            for y in 0..frame.height {
+                let src_start = (y * frame.width * 4) as usize;
+                let src_end = src_start + (frame.width * 4) as usize;
+                let dst_start = (((oy + y) * out_w + ox) * 4) as usize;
+                let dst_end = dst_start + (frame.width * 4) as usize;
+                rgba[dst_start..dst_end].copy_from_slice(&frame.rgba[src_start..src_end]);
+            }
+        }
+
+        let png = encode_rgba_png(out_w, out_h, &rgba)?;
+        Ok(ViewOutput {
+            rev: target_rev,
+            width: out_w,
+            height: out_h,
+            region: full_region,
+            png,
+            luma_mae: None,
         })
     }
 
@@ -651,18 +809,44 @@ fn draw_label(frame: &mut RenderedFrame, x: i32, y: i32, text: &str, bg: [u8; 4]
 }
 
 fn digit_3x5(ch: char) -> [u8; 5] {
-    match ch {
-        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+    match ch.to_ascii_uppercase() {
+        '0' | 'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' | 'I' => [0b010, 0b110, 0b010, 0b010, 0b111],
         '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
         '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
         '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
-        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '5' | 'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
         '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
         '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
         '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
         '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b111, 0b100, 0b100, 0b100, 0b111],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b111],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
+        'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
+        'Q' => [0b111, 0b101, 0b101, 0b111, 0b001],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
         '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        '_' => [0b000, 0b000, 0b000, 0b000, 0b111],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        ',' => [0b000, 0b000, 0b000, 0b010, 0b100],
         _ => [0; 5],
     }
 }

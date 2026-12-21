@@ -27,6 +27,7 @@ pub struct LayerSummary {
     pub visible: bool,
     pub strokes: usize,
     pub points: usize,
+    pub estimated_bytes: usize,
 }
 
 /// Compact token-efficient status receipt returned after paint, undo, redo, or status calls.
@@ -383,6 +384,7 @@ impl StudioSession {
                 visible: l.visible,
                 strokes: l.strokes.len(),
                 points: l.point_count(),
+                estimated_bytes: remarkable_ink::estimate_layer_bytes(l),
             })
             .collect();
         let total_strokes = count_strokes(&snap.layers);

@@ -4,12 +4,14 @@
 //! and Y spans `0..grid_height` proportionally (`0..1333.3` on portrait Paper Pro and rM2,
 //! `0..1777.8` on portrait Paper Pro Move, `0..750` on landscape Paper Pro).
 
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 
 use remarkable_ink::{
     BrushConfig, BrushTool, CanvasDimensions, CanvasProfile, DynamicsCurve, InkColor, JitterConfig,
     NamedColor, Orientation, Rgba, SeededRng, SynthesizedStroke, TaperEnvelope, Vec2,
-    sample_catmull_rom,
+    decimate_synthesized_stroke, point_in_polygon, polyline_length, sample_catmull_rom,
+    simplify_synthesized_stroke,
 };
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +116,20 @@ impl GridSpace {
     }
 }
 
+/// Active geometric clipping boundary in normalized grid coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipRegion {
+    /// Axis-aligned rectangle `(min_x, min_y)..(max_x, max_y)`.
+    Rect(GridBounds),
+    /// Closed polygon specified by vertices in grid coordinates.
+    Poly(Vec<(f32, f32)>),
+}
+
+fn default_tolerance() -> f32 {
+    0.35
+}
+
 /// Sticky brush state carried across lines in a painting session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrushState {
@@ -127,6 +143,18 @@ pub struct BrushState {
     pub pressure: f32,
     /// Active destination layer name.
     pub layer: String,
+    /// Curvature-preserving simplification tolerance in grid units (`0` disables simplification).
+    #[serde(default = "default_tolerance")]
+    pub tolerance: f32,
+    /// Optional per-stroke maximum point cap (`max_pts=<n>`).
+    #[serde(default)]
+    pub max_points: Option<usize>,
+    /// Optional active geometric clipping boundary (`clip` / `unclip`).
+    #[serde(default)]
+    pub clip: Option<ClipRegion>,
+    /// Reusable named compound stamps persisted across revisions (`stamp def <name> ... end`).
+    #[serde(default)]
+    pub stamps: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for BrushState {
@@ -138,6 +166,10 @@ impl Default for BrushState {
             taper: 0.25,
             pressure: 0.92,
             layer: "main".to_string(),
+            tolerance: default_tolerance(),
+            max_points: None,
+            clip: None,
+            stamps: BTreeMap::new(),
         }
     }
 }
@@ -188,6 +220,51 @@ pub fn compile_dsl(
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(1);
 
+    compile_dsl_inner(
+        script,
+        space,
+        &mut state,
+        &mut salt,
+        &mut strokes,
+        &mut directives,
+        &mut bounds,
+        &mut undo_steps,
+        &mut redo_steps,
+        0,
+    )?;
+
+    Ok(CompiledBatch {
+        strokes,
+        directives,
+        bounds: bounds.map(|b| b.clamp(space.grid_height)),
+        final_state: state,
+        undo_steps,
+        redo_steps,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_dsl_inner(
+    script: &str,
+    space: GridSpace,
+    state: &mut BrushState,
+    salt: &mut u64,
+    strokes: &mut Vec<LayeredStroke>,
+    directives: &mut Vec<LayerDirective>,
+    bounds: &mut Option<GridBounds>,
+    undo_steps: &mut usize,
+    redo_steps: &mut usize,
+    depth: usize,
+) -> Result<()> {
+    if depth > 4 {
+        return Err(Error::Dsl {
+            line: 1,
+            message: "stamp nesting depth exceeded limit (max 4)".to_string(),
+        });
+    }
+
+    let mut active_stamp_def: Option<(String, Vec<String>, usize)> = None;
+
     for (line_idx, raw_line) in script.lines().enumerate() {
         let line_no = line_idx + 1;
         let stripped = strip_comment(raw_line).trim();
@@ -206,13 +283,120 @@ pub fn compile_dsl(
             let cmd = tokens[0].to_ascii_lowercase();
             let args = &tokens[1..];
 
+            if let Some((name, mut body, start_line)) = active_stamp_def.take() {
+                let is_end = cmd == "end"
+                    || (cmd == "stamp"
+                        && args.first().is_some_and(|a| a.eq_ignore_ascii_case("end")));
+                if is_end {
+                    if body.is_empty() {
+                        return Err(Error::Dsl {
+                            line: start_line,
+                            message: format!("stamp '{name}' body cannot be empty"),
+                        });
+                    }
+                    state.stamps.insert(name, body);
+                } else {
+                    body.push(stmt.to_string());
+                    active_stamp_def = Some((name, body, start_line));
+                }
+                continue;
+            }
+
             match cmd.as_str() {
                 "use" => {
                     let prev_layer = state.layer.clone();
-                    apply_brush_tokens(args, &mut state, line_no)?;
+                    apply_brush_tokens(args, state, line_no)?;
                     if state.layer != prev_layer {
                         directives.push(LayerDirective::Select(state.layer.clone()));
                     }
+                }
+                "clip" => {
+                    if args.is_empty() {
+                        return Err(Error::Dsl {
+                            line: line_no,
+                            message: "clip expects x1,y1 x2,y2 | poly x1,y1 x2,y2 x3,y3 ... | off"
+                                .to_string(),
+                        });
+                    }
+                    if args[0].eq_ignore_ascii_case("off") || args[0].eq_ignore_ascii_case("none") {
+                        state.clip = None;
+                    } else if args[0].eq_ignore_ascii_case("poly") {
+                        let mut verts = Vec::new();
+                        for &tok in &args[1..] {
+                            let p = try_parse_point(tok).ok_or_else(|| Error::Dsl {
+                                line: line_no,
+                                message: format!("invalid clip polygon vertex '{tok}'"),
+                            })?;
+                            verts.push(p);
+                        }
+                        if verts.len() < 3 {
+                            return Err(Error::Dsl {
+                                line: line_no,
+                                message: "clip poly requires at least 3 x,y vertices".to_string(),
+                            });
+                        }
+                        state.clip = Some(ClipRegion::Poly(verts));
+                    } else {
+                        let mut pts = Vec::new();
+                        for &tok in args {
+                            let p = try_parse_point(tok).ok_or_else(|| Error::Dsl {
+                                line: line_no,
+                                message: format!("invalid clip corner '{tok}'"),
+                            })?;
+                            pts.push(p);
+                        }
+                        if pts.len() < 2 {
+                            return Err(Error::Dsl {
+                                line: line_no,
+                                message: "clip requires two corner points x1,y1 x2,y2".to_string(),
+                            });
+                        }
+                        state.clip = Some(ClipRegion::Rect(GridBounds {
+                            min_x: pts[0].0.min(pts[1].0),
+                            min_y: pts[0].1.min(pts[1].1),
+                            max_x: pts[0].0.max(pts[1].0),
+                            max_y: pts[0].1.max(pts[1].1),
+                        }));
+                    }
+                }
+                "unclip" => {
+                    state.clip = None;
+                }
+                "stamp" => {
+                    if args.is_empty() {
+                        return Err(Error::Dsl {
+                            line: line_no,
+                            message: "stamp requires 'def <name>' or '<name> x,y [options]'"
+                                .to_string(),
+                        });
+                    }
+                    if args[0].eq_ignore_ascii_case("def") {
+                        let name = args.get(1).copied().ok_or_else(|| Error::Dsl {
+                            line: line_no,
+                            message: "stamp def requires a stamp name".to_string(),
+                        })?;
+                        active_stamp_def = Some((name.to_string(), Vec::new(), line_no));
+                    } else {
+                        emit_stamp_instance(
+                            args,
+                            state,
+                            space,
+                            line_no,
+                            salt,
+                            strokes,
+                            directives,
+                            bounds,
+                            undo_steps,
+                            redo_steps,
+                            depth + 1,
+                        )?;
+                    }
+                }
+                "end" => {
+                    return Err(Error::Dsl {
+                        line: line_no,
+                        message: "unexpected 'end' outside stamp def".to_string(),
+                    });
                 }
                 "layer" => {
                     if args.is_empty() {
@@ -268,7 +452,7 @@ pub fn compile_dsl(
                     } else {
                         1
                     };
-                    undo_steps = undo_steps.saturating_add(n.max(1));
+                    *undo_steps = undo_steps.saturating_add(n.max(1));
                 }
                 "redo" => {
                     let n = if let Some(tok) = args.first() {
@@ -279,7 +463,7 @@ pub fn compile_dsl(
                     } else {
                         1
                     };
-                    redo_steps = redo_steps.saturating_add(n.max(1));
+                    *redo_steps = redo_steps.saturating_add(n.max(1));
                 }
                 "s" | "spline" | "l" | "line" => {
                     let smooth = cmd == "s" || cmd == "spline";
@@ -298,19 +482,7 @@ pub fn compile_dsl(
                             message: format!("{cmd} requires at least two x,y points"),
                         });
                     }
-                    let built = synthesize_grid_stroke(
-                        &pts,
-                        smooth,
-                        &local,
-                        space,
-                        false,
-                        &mut salt,
-                        &mut bounds,
-                    )?;
-                    strokes.push(LayeredStroke {
-                        layer: local.layer,
-                        stroke: built,
-                    });
+                    emit_grid_strokes(&pts, smooth, &local, space, false, salt, strokes, bounds)?;
                 }
                 "dot" | "dab" => {
                     let mut local = state.clone();
@@ -333,19 +505,9 @@ pub fn compile_dsl(
                     let pts = vec![(cx - r, cy), (cx, cy), (cx + r, cy)];
                     let mut dot_state = local.clone();
                     dot_state.taper = dot_state.taper.max(0.45);
-                    let built = synthesize_grid_stroke(
-                        &pts,
-                        false,
-                        &dot_state,
-                        space,
-                        false,
-                        &mut salt,
-                        &mut bounds,
+                    emit_grid_strokes(
+                        &pts, false, &dot_state, space, false, salt, strokes, bounds,
                     )?;
-                    strokes.push(LayeredStroke {
-                        layer: local.layer,
-                        stroke: built,
-                    });
                 }
                 "arc" => {
                     let mut local = state.clone();
@@ -385,85 +547,33 @@ pub fn compile_dsl(
                         let rad = deg.to_radians();
                         arc_pts.push((cx + rad.cos() * r, cy + rad.sin() * r));
                     }
-                    let built = synthesize_grid_stroke(
-                        &arc_pts,
-                        false,
-                        &local,
-                        space,
-                        false,
-                        &mut salt,
-                        &mut bounds,
+                    emit_grid_strokes(
+                        &arc_pts, false, &local, space, false, salt, strokes, bounds,
                     )?;
-                    strokes.push(LayeredStroke {
-                        layer: local.layer,
-                        stroke: built,
-                    });
                 }
                 "grad" | "wash" => {
-                    emit_gradient_fill(
-                        args,
-                        &state,
-                        space,
-                        line_no,
-                        &mut salt,
-                        &mut strokes,
-                        &mut bounds,
-                    )?;
+                    emit_gradient_fill(args, state, space, line_no, salt, strokes, bounds)?;
                 }
                 "oval" | "sfumato" => {
-                    emit_oval_fill(
-                        args,
-                        &state,
-                        space,
-                        line_no,
-                        &mut salt,
-                        &mut strokes,
-                        &mut bounds,
-                    )?;
+                    emit_oval_fill(args, state, space, line_no, salt, strokes, bounds)?;
                 }
                 "poly" | "fill" => {
-                    emit_poly_fill(
-                        args,
-                        &state,
-                        space,
-                        line_no,
-                        &mut salt,
-                        &mut strokes,
-                        &mut bounds,
-                    )?;
+                    emit_poly_fill(args, state, space, line_no, salt, strokes, bounds)?;
                 }
                 "glaze" | "air" => {
-                    emit_glaze_stroke(
-                        args,
-                        &state,
-                        space,
-                        line_no,
-                        &mut salt,
-                        &mut strokes,
-                        &mut bounds,
-                    )?;
+                    emit_glaze_stroke(args, state, space, line_no, salt, strokes, bounds)?;
                 }
                 "blob" | "shape" => {
-                    emit_blob_fill(
-                        args,
-                        &state,
-                        space,
-                        line_no,
-                        &mut salt,
-                        &mut strokes,
-                        &mut bounds,
-                    )?;
+                    emit_blob_fill(args, state, space, line_no, salt, strokes, bounds)?;
                 }
                 "hatch" | "shade" => {
-                    emit_hatch_fill(
-                        args,
-                        &state,
-                        space,
-                        line_no,
-                        &mut salt,
-                        &mut strokes,
-                        &mut bounds,
-                    )?;
+                    emit_hatch_fill(args, state, space, line_no, salt, strokes, bounds)?;
+                }
+                "ribbon" | "band" => {
+                    emit_ribbon_fill(args, state, space, line_no, salt, strokes, bounds)?;
+                }
+                "striate" | "flow" => {
+                    emit_striate_strokes(args, state, space, line_no, salt, strokes, bounds)?;
                 }
                 other => {
                     return Err(Error::Dsl {
@@ -475,14 +585,14 @@ pub fn compile_dsl(
         }
     }
 
-    Ok(CompiledBatch {
-        strokes,
-        directives,
-        bounds: bounds.map(|b| b.clamp(space.grid_height)),
-        final_state: state,
-        undo_steps,
-        redo_steps,
-    })
+    if let Some((name, _, start_line)) = active_stamp_def {
+        return Err(Error::Dsl {
+            line: start_line,
+            message: format!("unterminated stamp def '{name}' (missing 'end')"),
+        });
+    }
+
+    Ok(())
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -530,6 +640,24 @@ fn apply_brush_tokens(tokens: &[&str], state: &mut BrushState, line_no: usize) -
                 });
             }
             state.layer = val.to_string();
+        } else if let Some(val) = tok
+            .strip_prefix("tol=")
+            .or_else(|| tok.strip_prefix("simplify="))
+        {
+            state.tolerance = parse_f32(val, line_no, "tol")?.clamp(0.0, 12.0);
+        } else if let Some(val) = tok
+            .strip_prefix("max_pts=")
+            .or_else(|| tok.strip_prefix("budget="))
+        {
+            if val.eq_ignore_ascii_case("none") || val == "0" {
+                state.max_points = None;
+            } else {
+                let cap = val.parse::<usize>().map_err(|_| Error::Dsl {
+                    line: line_no,
+                    message: format!("invalid max_pts '{val}'"),
+                })?;
+                state.max_points = Some(cap.max(2));
+            }
         } else if tok.starts_with('#') {
             state.color = parse_hex_color(tok, line_no)?;
         } else if let Some(tool) = parse_tool(tok) {
@@ -688,6 +816,185 @@ fn expand_bounds(bounds: &mut Option<GridBounds>, x: f32, y: f32, pad: f32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_grid_strokes(
+    grid_pts: &[(f32, f32)],
+    smooth: bool,
+    state: &BrushState,
+    space: GridSpace,
+    constant_pressure: bool,
+    salt: &mut u64,
+    out: &mut Vec<LayeredStroke>,
+    bounds: &mut Option<GridBounds>,
+) -> Result<()> {
+    if grid_pts.len() < 2 {
+        return Ok(());
+    }
+    let dense: Vec<(f32, f32)> = if smooth && grid_pts.len() >= 3 {
+        let vec2s: Vec<Vec2> = grid_pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+        sample_catmull_rom(&vec2s, false, 0.5, 6.0)?
+            .into_iter()
+            .map(|v| (v.x, v.y))
+            .collect()
+    } else {
+        grid_pts.to_vec()
+    };
+
+    let segments = match state.clip.as_ref() {
+        Some(region) => clip_polyline(&dense, region),
+        None => vec![dense],
+    };
+
+    for seg in segments {
+        if seg.len() < 2 {
+            continue;
+        }
+        let built =
+            synthesize_grid_stroke(&seg, false, state, space, constant_pressure, salt, bounds)?;
+        out.push(LayeredStroke {
+            layer: state.layer.clone(),
+            stroke: built,
+        });
+    }
+    Ok(())
+}
+
+fn clip_polyline(pts: &[(f32, f32)], region: &ClipRegion) -> Vec<Vec<(f32, f32)>> {
+    let mut result: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut current: Vec<(f32, f32)> = Vec::new();
+
+    for win in pts.windows(2) {
+        let (a, b) = (win[0], win[1]);
+        let clipped_pieces = match region {
+            ClipRegion::Rect(rect) => clip_segment_rect(a, b, *rect).into_iter().collect(),
+            ClipRegion::Poly(poly) => clip_segment_poly(a, b, poly),
+        };
+        if clipped_pieces.is_empty() {
+            if current.len() >= 2 {
+                result.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            continue;
+        }
+        for (p0, p1) in clipped_pieces {
+            let cont = current
+                .last()
+                .is_some_and(|&(lx, ly)| (lx - p0.0).hypot(ly - p0.1) < 0.25);
+            if cont {
+                current.push(p1);
+            } else {
+                if current.len() >= 2 {
+                    result.push(std::mem::take(&mut current));
+                }
+                current = vec![p0, p1];
+            }
+        }
+    }
+    if current.len() >= 2 {
+        result.push(current);
+    }
+    result
+}
+
+/// Liang-Barsky parametric segment clipping against an axis-aligned rectangle.
+fn clip_segment_rect(
+    a: (f32, f32),
+    b: (f32, f32),
+    rect: GridBounds,
+) -> Option<((f32, f32), (f32, f32))> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+
+    let checks = [
+        (-dx, a.0 - rect.min_x),
+        (dx, rect.max_x - a.0),
+        (-dy, a.1 - rect.min_y),
+        (dy, rect.max_y - a.1),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-7 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return None;
+                }
+                t0 = t0.max(t);
+            } else {
+                if t < t0 {
+                    return None;
+                }
+                t1 = t1.min(t);
+            }
+        }
+    }
+    if t1 < t0 {
+        return None;
+    }
+    Some((
+        (a.0 + dx * t0, a.1 + dy * t0),
+        (a.0 + dx * t1, a.1 + dy * t1),
+    ))
+}
+
+/// Exact segment clipping against an arbitrary closed polygon (convex or concave).
+fn clip_segment_poly(
+    a: (f32, f32),
+    b: (f32, f32),
+    poly: &[(f32, f32)],
+) -> Vec<((f32, f32), (f32, f32))> {
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    let poly_v: Vec<Vec2> = poly.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let mut ts = vec![0.0_f32, 1.0_f32];
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+
+    for i in 0..poly.len() {
+        let c = poly[i];
+        let d = poly[(i + 1) % poly.len()];
+        let ex = d.0 - c.0;
+        let ey = d.1 - c.1;
+        let denom = dx * ey - dy * ex;
+        if denom.abs() < 1e-7 {
+            continue;
+        }
+        let acx = c.0 - a.0;
+        let acy = c.1 - a.1;
+        let t = (acx * ey - acy * ex) / denom;
+        let u = (acx * dy - acy * dx) / denom;
+        if (0.0..=1.0).contains(&t) && (-1e-5..=1.0 + 1e-5).contains(&u) {
+            ts.push(t);
+        }
+    }
+    ts.sort_by(f32::total_cmp);
+    ts.dedup_by(|x, y| (*x - *y).abs() < 1e-5);
+
+    let mut out = Vec::new();
+    for pair in ts.windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        if t1 - t0 < 1e-5 {
+            continue;
+        }
+        let tm = 0.5 * (t0 + t1);
+        let mid = Vec2::new(a.0 + dx * tm, a.1 + dy * tm);
+        if point_in_polygon(mid, &poly_v) {
+            out.push((
+                (a.0 + dx * t0, a.1 + dy * t0),
+                (a.0 + dx * t1, a.1 + dy * t1),
+            ));
+        }
+    }
+    out
+}
+
 fn synthesize_grid_stroke(
     grid_pts: &[(f32, f32)],
     smooth: bool,
@@ -704,15 +1011,51 @@ fn synthesize_grid_stroke(
         native_pts.push(space.to_native(gx, gy));
     }
 
-    let poly = if smooth && native_pts.len() >= 3 {
+    let mut poly = if smooth && native_pts.len() >= 3 {
         sample_catmull_rom(&native_pts, false, 0.5, 8.0)?
     } else {
         native_pts
     };
 
     let width_native = space.width_to_native(state.width);
-    let spacing = (width_native * 0.40).clamp(2.2, 14.0);
-    let pressure = if constant_pressure {
+    let total_len = polyline_length(&poly);
+    let is_miniature = total_len < 4.5;
+
+    // Guarantee reliable miniature stroke geometry (short 2-point calligraphy/detail marks never vanish).
+    if is_miniature {
+        let first = poly[0];
+        let last = *poly.last().unwrap_or(&first);
+        let dx = last.x - first.x;
+        let dy = last.y - first.y;
+        let dist = dx.hypot(dy);
+        let (ux, uy) = if dist > 1e-4 {
+            (dx / dist, dy / dist)
+        } else {
+            (1.0, 0.0)
+        };
+        let half = (width_native * 0.35).clamp(1.6, 4.5).max(dist * 0.5);
+        let mid = Vec2::new(0.5 * (first.x + last.x), 0.5 * (first.y + last.y));
+        poly = vec![
+            space
+                .canvas
+                .clamp(Vec2::new(mid.x - ux * half, mid.y - uy * half)),
+            space.canvas.clamp(mid),
+            space
+                .canvas
+                .clamp(Vec2::new(mid.x + ux * half, mid.y + uy * half)),
+        ];
+    }
+
+    // Adaptive point spacing: coarser on straight/constant fills, fine on miniature & curved strokes.
+    let spacing = if is_miniature {
+        (polyline_length(&poly) / 3.0).clamp(0.8, 2.5)
+    } else if constant_pressure {
+        (width_native * 1.15).clamp(8.0, 36.0)
+    } else {
+        (width_native * 0.48).clamp(2.4, 16.0)
+    };
+
+    let pressure = if constant_pressure || is_miniature {
         DynamicsCurve::constant(state.pressure)
     } else {
         DynamicsCurve::bell((state.pressure * 0.45).max(0.22), state.pressure, 0.5)
@@ -724,6 +1067,13 @@ fn synthesize_grid_stroke(
             min_scale: state.taper.max(0.92),
             power: 1.0,
         }
+    } else if is_miniature {
+        TaperEnvelope {
+            start_fraction: 0.10,
+            end_fraction: 0.10,
+            min_scale: state.taper.max(0.75),
+            power: 1.0,
+        }
     } else {
         TaperEnvelope {
             start_fraction: 0.22,
@@ -733,9 +1083,13 @@ fn synthesize_grid_stroke(
         }
     };
     let jitter = JitterConfig {
-        position: (width_native * 0.025).min(1.2),
-        width: 0.04,
-        pressure: 0.03,
+        position: if is_miniature {
+            0.0
+        } else {
+            (width_native * 0.025).min(1.2)
+        },
+        width: if is_miniature { 0.0 } else { 0.04 },
+        pressure: if is_miniature { 0.0 } else { 0.03 },
         coherence: 0.72,
     };
 
@@ -748,7 +1102,22 @@ fn synthesize_grid_stroke(
         .jitter(jitter)
         .seed(next_salt(salt));
 
-    Ok(config.synthesize_polyline(space.profile, &poly, next_salt(salt))?)
+    let mut stroke = config.synthesize_polyline(space.profile, &poly, next_salt(salt))?;
+
+    // Curvature-preserving point simplification slashes redundant points on straight sweeps/hatches.
+    if !is_miniature && state.tolerance > 0.0 && stroke.line.points.len() > 6 {
+        let tol_native =
+            state.tolerance * space.native_per_grid * if constant_pressure { 1.4 } else { 0.75 };
+        stroke = simplify_synthesized_stroke(&stroke, tol_native, 2.0, 3)?;
+    }
+
+    if let Some(cap) = state.max_points
+        && stroke.line.points.len() > cap
+    {
+        stroke = decimate_synthesized_stroke(&stroke, cap);
+    }
+
+    Ok(stroke)
 }
 
 /// Seamless painterly rectangular gradient wash (`grad x1,y1 x2,y2 #c1 #c2 [angle=<deg>] [rows=<n>]`).
@@ -842,12 +1211,16 @@ fn emit_gradient_fill(
         stroke_state.color = mix_color(c1, c2, t, (rng.next_f32() - 0.5) * 5.0);
         stroke_state.width = brush_w * (0.96 + rng.next_f32() * 0.08);
         stroke_state.taper = 1.0;
-        let built =
-            synthesize_grid_stroke(&row_pts, true, &stroke_state, space, true, salt, bounds)?;
-        out.push(LayeredStroke {
-            layer: local.layer.clone(),
-            stroke: built,
-        });
+        emit_grid_strokes(
+            &row_pts,
+            true,
+            &stroke_state,
+            space,
+            true,
+            salt,
+            out,
+            bounds,
+        )?;
     }
     Ok(())
 }
@@ -946,12 +1319,16 @@ fn emit_oval_fill(
             let mut stroke_state = local.clone();
             stroke_state.color = mix_color(c_outer, c_inner, glow, (rng.next_f32() - 0.5) * 5.0);
             stroke_state.width = brush_w * (0.94 + rng.next_f32() * 0.12);
-            let built =
-                synthesize_grid_stroke(&row_pts, true, &stroke_state, space, true, salt, bounds)?;
-            out.push(LayeredStroke {
-                layer: local.layer.clone(),
-                stroke: built,
-            });
+            emit_grid_strokes(
+                &row_pts,
+                true,
+                &stroke_state,
+                space,
+                true,
+                salt,
+                out,
+                bounds,
+            )?;
         }
     }
 
@@ -971,12 +1348,7 @@ fn emit_oval_fill(
     } else {
         (local.pressure * 0.42).clamp(0.18, 0.55)
     };
-    let rim_stroke =
-        synthesize_grid_stroke(&rim_pts, false, &rim_state, space, true, salt, bounds)?;
-    out.push(LayeredStroke {
-        layer: local.layer,
-        stroke: rim_stroke,
-    });
+    emit_grid_strokes(&rim_pts, false, &rim_state, space, true, salt, out, bounds)?;
     Ok(())
 }
 
@@ -1068,12 +1440,16 @@ fn emit_poly_fill(
             let mut stroke_state = local.clone();
             stroke_state.color = mix_color(c1, c2, t, (rng.next_f32() - 0.5) * 5.0);
             stroke_state.width = brush_w * (0.94 + rng.next_f32() * 0.12);
-            let built =
-                synthesize_grid_stroke(&row_pts, true, &stroke_state, space, true, salt, bounds)?;
-            out.push(LayeredStroke {
-                layer: local.layer.clone(),
-                stroke: built,
-            });
+            emit_grid_strokes(
+                &row_pts,
+                true,
+                &stroke_state,
+                space,
+                true,
+                salt,
+                out,
+                bounds,
+            )?;
         }
     }
 
@@ -1083,11 +1459,7 @@ fn emit_poly_fill(
     let mut rim = local.clone();
     rim.color = mix_color(c1, c2, 0.5, 0.0);
     rim.width = (brush_w * 0.72).max(2.5);
-    let rim_stroke = synthesize_grid_stroke(&closed, false, &rim, space, true, salt, bounds)?;
-    out.push(LayeredStroke {
-        layer: local.layer,
-        stroke: rim_stroke,
-    });
+    emit_grid_strokes(&closed, false, &rim, space, true, salt, out, bounds)?;
     Ok(())
 }
 
@@ -1127,11 +1499,7 @@ fn emit_glaze_stroke(
         pass_state.width = (local.width * w_mult).clamp(1.2, 260.0);
         pass_state.pressure = (local.pressure * p_mult).clamp(0.10, 0.96);
         pass_state.taper = local.taper.min(0.18);
-        let built = synthesize_grid_stroke(&pts, true, &pass_state, space, false, salt, bounds)?;
-        out.push(LayeredStroke {
-            layer: local.layer.clone(),
-            stroke: built,
-        });
+        emit_grid_strokes(&pts, true, &pass_state, space, false, salt, out, bounds)?;
     }
     Ok(())
 }
@@ -1247,12 +1615,16 @@ fn emit_blob_fill(
             let mut stroke_state = local.clone();
             stroke_state.color = mix_color(c1, c2, t, (rng.next_f32() - 0.5) * 4.0);
             stroke_state.width = brush_w * (0.95 + rng.next_f32() * 0.10);
-            let built =
-                synthesize_grid_stroke(&row_pts, true, &stroke_state, space, true, salt, bounds)?;
-            out.push(LayeredStroke {
-                layer: local.layer.clone(),
-                stroke: built,
-            });
+            emit_grid_strokes(
+                &row_pts,
+                true,
+                &stroke_state,
+                space,
+                true,
+                salt,
+                out,
+                bounds,
+            )?;
         }
     }
 
@@ -1267,21 +1639,12 @@ fn emit_blob_fill(
         ink_state.width = outline_width.unwrap_or(5.0);
         ink_state.pressure = 0.94;
         ink_state.taper = 0.75;
-        let rim_stroke =
-            synthesize_grid_stroke(&closed, false, &ink_state, space, true, salt, bounds)?;
-        out.push(LayeredStroke {
-            layer: local.layer,
-            stroke: rim_stroke,
-        });
+        emit_grid_strokes(&closed, false, &ink_state, space, true, salt, out, bounds)?;
     } else {
         let mut rim = local.clone();
         rim.color = mix_color(c1, c2, 0.5, 0.0);
         rim.width = (brush_w * 0.68).max(2.5);
-        let rim_stroke = synthesize_grid_stroke(&closed, false, &rim, space, true, salt, bounds)?;
-        out.push(LayeredStroke {
-            layer: local.layer,
-            stroke: rim_stroke,
-        });
+        emit_grid_strokes(&closed, false, &rim, space, true, salt, out, bounds)?;
     }
     Ok(())
 }
@@ -1377,13 +1740,401 @@ fn emit_hatch_fill(
                     to_orig(rmid, scan_y + arch),
                     to_orig(rx1, scan_y),
                 ];
-                let built = synthesize_grid_stroke(&pts, true, &local, space, false, salt, bounds)?;
-                out.push(LayeredStroke {
-                    layer: local.layer.clone(),
-                    stroke: built,
-                });
+                emit_grid_strokes(&pts, true, &local, space, false, salt, out, bounds)?;
             }
         }
     }
     Ok(())
+}
+
+/// Samples a guide spline uniformly into `count` arc-length-parameterized grid points.
+fn sample_guide_uniform(ctrl: &[(f32, f32)], count: usize) -> Result<Vec<(f32, f32)>> {
+    let dense: Vec<(f32, f32)> = if ctrl.len() >= 3 {
+        let vec2s: Vec<Vec2> = ctrl.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+        sample_catmull_rom(&vec2s, false, 0.5, 4.0)?
+            .into_iter()
+            .map(|v| (v.x, v.y))
+            .collect()
+    } else {
+        ctrl.to_vec()
+    };
+
+    let mut cum = Vec::with_capacity(dense.len());
+    cum.push(0.0_f32);
+    for w in dense.windows(2) {
+        let seg = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        cum.push(cum.last().copied().unwrap_or(0.0) + seg);
+    }
+    let total = cum.last().copied().unwrap_or(0.0).max(1e-4);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let target = total * (i as f32 / (count - 1).max(1) as f32);
+        let idx = cum
+            .partition_point(|&d| d < target)
+            .saturating_sub(1)
+            .min(dense.len().saturating_sub(2));
+        let d0 = cum[idx];
+        let d1 = cum[idx + 1];
+        let frac = if (d1 - d0).abs() > 1e-6 {
+            ((target - d0) / (d1 - d0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = dense[idx];
+        let b = dense[idx + 1];
+        out.push((a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac));
+    }
+    Ok(out)
+}
+
+/// Smooth variable-width tapered ribbon fill between two Catmull-Rom guide splines
+/// (`ribbon [overrides] x1,y1 ... | x1',y1' ... [#c2] [rows=<n>] [outline=#hex] [ow=<n>]`).
+fn emit_ribbon_fill(
+    args: &[&str],
+    base_state: &BrushState,
+    space: GridSpace,
+    line_no: usize,
+    salt: &mut u64,
+    out: &mut Vec<LayeredStroke>,
+    bounds: &mut Option<GridBounds>,
+) -> Result<()> {
+    let mut local = base_state.clone();
+    let mut side_a = Vec::new();
+    let mut side_b = Vec::new();
+    let mut colors = Vec::new();
+    let mut explicit_rows: Option<usize> = None;
+    let mut outline_color: Option<InkColor> = None;
+    let mut outline_width: Option<f32> = None;
+    let mut in_b = false;
+
+    for &tok in args {
+        if tok == "|" {
+            in_b = true;
+        } else if let Some(val) = tok.strip_prefix("rows=") {
+            explicit_rows = Some(val.parse::<usize>().map_err(|_| Error::Dsl {
+                line: line_no,
+                message: format!("invalid rows '{val}'"),
+            })?);
+        } else if let Some(val) = tok
+            .strip_prefix("outline=")
+            .or_else(|| tok.strip_prefix("o="))
+        {
+            outline_color = Some(if val.starts_with('#') {
+                parse_hex_color(val, line_no)?
+            } else if let Some(named) = parse_named_color(val) {
+                InkColor::Named(named)
+            } else {
+                return Err(Error::Dsl {
+                    line: line_no,
+                    message: format!("invalid outline color '{val}'"),
+                });
+            });
+        } else if let Some(val) = tok.strip_prefix("ow=") {
+            outline_width = Some(parse_f32(val, line_no, "ow")?.clamp(1.0, 40.0));
+        } else if let Some(p) = try_parse_point(tok) {
+            if in_b {
+                side_b.push(p);
+            } else {
+                side_a.push(p);
+            }
+        } else if tok.starts_with('#') {
+            colors.push(parse_hex_color(tok, line_no)?);
+        } else {
+            apply_brush_tokens(&[tok], &mut local, line_no)?;
+        }
+    }
+
+    if !in_b || side_a.len() < 2 || side_b.len() < 2 {
+        return Err(Error::Dsl {
+            line: line_no,
+            message: "ribbon requires two splines separated by '|' (at least 2 points each)"
+                .to_string(),
+        });
+    }
+
+    let samples = 36usize;
+    let ga = sample_guide_uniform(&side_a, samples)?;
+    let gb = sample_guide_uniform(&side_b, samples)?;
+    let max_sep = ga
+        .iter()
+        .zip(&gb)
+        .map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1))
+        .fold(1.0_f32, f32::max);
+
+    let brush_w = local.width.max(3.0);
+    let rows = explicit_rows
+        .unwrap_or_else(|| ((max_sep / (brush_w * 0.48)).ceil() as usize + 1).clamp(2, 80))
+        .clamp(2, 140);
+    let c1 = colors
+        .first()
+        .copied()
+        .map(color_to_rgb)
+        .unwrap_or_else(|| color_to_rgb(local.color));
+    let c2 = colors.get(1).copied().map(color_to_rgb).unwrap_or(c1);
+    let mut rng = SeededRng::new(next_salt(salt));
+
+    for i in 0..rows {
+        let v = i as f32 / (rows - 1) as f32;
+        let pts: Vec<(f32, f32)> = ga
+            .iter()
+            .zip(&gb)
+            .map(|(a, b)| (a.0 + (b.0 - a.0) * v, a.1 + (b.1 - a.1) * v))
+            .collect();
+        let mut st = local.clone();
+        st.color = mix_color(c1, c2, v, (rng.next_f32() - 0.5) * 4.0);
+        st.width = (max_sep / rows as f32 * 1.55).clamp(brush_w * 0.75, brush_w * 1.35);
+        emit_grid_strokes(&pts, false, &st, space, true, salt, out, bounds)?;
+    }
+
+    if let Some(oc) = outline_color {
+        let mut ink = local.clone();
+        ink.tool = BrushTool::Calligraphy;
+        ink.color = oc;
+        ink.width = outline_width.unwrap_or(4.0);
+        ink.pressure = 0.94;
+        ink.taper = 0.72;
+        emit_grid_strokes(&ga, false, &ink, space, true, salt, out, bounds)?;
+        emit_grid_strokes(&gb, false, &ink, space, true, salt, out, bounds)?;
+    }
+    Ok(())
+}
+
+/// Parallel curved flow / striation strokes interpolated between two Catmull-Rom guide splines
+/// (`striate [overrides] x1,y1 ... | x1',y1' ... [#c2] [count=<n>] [spacing=<n>] [w0=<n>] [w1=<n>]`).
+fn emit_striate_strokes(
+    args: &[&str],
+    base_state: &BrushState,
+    space: GridSpace,
+    line_no: usize,
+    salt: &mut u64,
+    out: &mut Vec<LayeredStroke>,
+    bounds: &mut Option<GridBounds>,
+) -> Result<()> {
+    let mut local = base_state.clone();
+    let mut side_a = Vec::new();
+    let mut side_b = Vec::new();
+    let mut colors = Vec::new();
+    let mut explicit_count: Option<usize> = None;
+    let mut spacing: Option<f32> = None;
+    let mut w0: Option<f32> = None;
+    let mut w1: Option<f32> = None;
+    let mut in_b = false;
+
+    for &tok in args {
+        if tok == "|" {
+            in_b = true;
+        } else if let Some(val) = tok
+            .strip_prefix("count=")
+            .or_else(|| tok.strip_prefix("n="))
+        {
+            explicit_count = Some(val.parse::<usize>().map_err(|_| Error::Dsl {
+                line: line_no,
+                message: format!("invalid count '{val}'"),
+            })?);
+        } else if let Some(val) = tok
+            .strip_prefix("spacing=")
+            .or_else(|| tok.strip_prefix("sp="))
+        {
+            spacing = Some(parse_f32(val, line_no, "spacing")?.clamp(1.5, 120.0));
+        } else if let Some(val) = tok.strip_prefix("w0=") {
+            w0 = Some(parse_f32(val, line_no, "w0")?.clamp(0.5, 120.0));
+        } else if let Some(val) = tok.strip_prefix("w1=") {
+            w1 = Some(parse_f32(val, line_no, "w1")?.clamp(0.5, 120.0));
+        } else if let Some(p) = try_parse_point(tok) {
+            if in_b {
+                side_b.push(p);
+            } else {
+                side_a.push(p);
+            }
+        } else if tok.starts_with('#') {
+            colors.push(parse_hex_color(tok, line_no)?);
+        } else {
+            apply_brush_tokens(&[tok], &mut local, line_no)?;
+        }
+    }
+
+    if !in_b || side_a.len() < 2 || side_b.len() < 2 {
+        return Err(Error::Dsl {
+            line: line_no,
+            message: "striate requires two splines separated by '|' (at least 2 points each)"
+                .to_string(),
+        });
+    }
+
+    let samples = 36usize;
+    let ga = sample_guide_uniform(&side_a, samples)?;
+    let gb = sample_guide_uniform(&side_b, samples)?;
+    let mean_sep = ga
+        .iter()
+        .zip(&gb)
+        .map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1))
+        .sum::<f32>()
+        / samples as f32;
+
+    let count = explicit_count
+        .unwrap_or_else(|| {
+            if let Some(sp) = spacing {
+                ((mean_sep / sp).round() as usize).clamp(2, 96)
+            } else {
+                ((mean_sep / (local.width * 1.9).max(5.0)).round() as usize).clamp(3, 64)
+            }
+        })
+        .clamp(2, 120);
+
+    let c1 = colors
+        .first()
+        .copied()
+        .map(color_to_rgb)
+        .unwrap_or_else(|| color_to_rgb(local.color));
+    let c2 = colors.get(1).copied().map(color_to_rgb).unwrap_or(c1);
+    let width_start = w0.unwrap_or(local.width);
+    let width_end = w1.unwrap_or(width_start);
+    let mut rng = SeededRng::new(next_salt(salt));
+
+    for i in 0..count {
+        let v = (i as f32 + 0.5) / count as f32;
+        let pts: Vec<(f32, f32)> = ga
+            .iter()
+            .zip(&gb)
+            .map(|(a, b)| {
+                let jx = (rng.next_f32() - 0.5) * 0.4;
+                let jy = (rng.next_f32() - 0.5) * 0.4;
+                (a.0 + (b.0 - a.0) * v + jx, a.1 + (b.1 - a.1) * v + jy)
+            })
+            .collect();
+        let mut st = local.clone();
+        st.color = mix_color(c1, c2, v, (rng.next_f32() - 0.5) * 4.0);
+        st.width = width_start + (width_end - width_start) * v;
+        emit_grid_strokes(&pts, false, &st, space, false, salt, out, bounds)?;
+    }
+    Ok(())
+}
+
+/// Places a previously defined compound stamp with affine transform and optional seeded jitter
+/// (`stamp <name> x,y [scale=<n>] [sx=<n>] [sy=<n>] [rot=<deg>] [flipx] [flipy] [jitter=<n>] [seed=<n>] [overrides]`).
+#[allow(clippy::too_many_arguments)]
+fn emit_stamp_instance(
+    args: &[&str],
+    base_state: &BrushState,
+    space: GridSpace,
+    line_no: usize,
+    salt: &mut u64,
+    strokes: &mut Vec<LayeredStroke>,
+    directives: &mut Vec<LayerDirective>,
+    bounds: &mut Option<GridBounds>,
+    undo_steps: &mut usize,
+    redo_steps: &mut usize,
+    depth: usize,
+) -> Result<()> {
+    let name = args[0];
+    let body = base_state
+        .stamps
+        .get(name)
+        .cloned()
+        .ok_or_else(|| Error::Dsl {
+            line: line_no,
+            message: format!("unknown stamp '{name}'"),
+        })?;
+
+    let mut local = base_state.clone();
+    let mut origin: Option<(f32, f32)> = None;
+    let mut sx = 1.0_f32;
+    let mut sy = 1.0_f32;
+    let mut rot_deg = 0.0_f32;
+    let mut flip_x = false;
+    let mut flip_y = false;
+    let mut jitter = 0.0_f32;
+    let mut explicit_seed: Option<u64> = None;
+
+    for &tok in &args[1..] {
+        if let Some(val) = tok
+            .strip_prefix("scale=")
+            .or_else(|| tok.strip_prefix("sc="))
+        {
+            let s = parse_f32(val, line_no, "scale")?.clamp(0.05, 20.0);
+            sx = s;
+            sy = s;
+        } else if let Some(val) = tok.strip_prefix("sx=") {
+            sx = parse_f32(val, line_no, "sx")?.clamp(0.05, 20.0);
+        } else if let Some(val) = tok.strip_prefix("sy=") {
+            sy = parse_f32(val, line_no, "sy")?.clamp(0.05, 20.0);
+        } else if let Some(val) = tok.strip_prefix("rot=").or_else(|| tok.strip_prefix("a=")) {
+            rot_deg = parse_f32(val, line_no, "rot")?;
+        } else if tok.eq_ignore_ascii_case("flipx") {
+            flip_x = true;
+        } else if tok.eq_ignore_ascii_case("flipy") {
+            flip_y = true;
+        } else if let Some(val) = tok
+            .strip_prefix("jitter=")
+            .or_else(|| tok.strip_prefix("j="))
+        {
+            jitter = parse_f32(val, line_no, "jitter")?.clamp(0.0, 40.0);
+        } else if let Some(val) = tok.strip_prefix("seed=") {
+            explicit_seed = Some(val.parse::<u64>().map_err(|_| Error::Dsl {
+                line: line_no,
+                message: format!("invalid seed '{val}'"),
+            })?);
+        } else if let Some(p) = try_parse_point(tok) {
+            origin = Some(p);
+        } else {
+            apply_brush_tokens(&[tok], &mut local, line_no)?;
+        }
+    }
+
+    let (tx, ty) = origin.ok_or_else(|| Error::Dsl {
+        line: line_no,
+        message: format!("stamp '{name}' requires placement coordinate x,y"),
+    })?;
+
+    let fx = if flip_x { -sx } else { sx };
+    let fy = if flip_y { -sy } else { sy };
+    let avg_scale = 0.5 * (sx.abs() + sy.abs());
+    let rad = rot_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    let mut rng = SeededRng::new(explicit_seed.unwrap_or_else(|| next_salt(salt)));
+
+    let mut expanded_lines = Vec::with_capacity(body.len());
+    for stmt in &body {
+        let mut out_tokens = Vec::new();
+        for tok in stmt.split_whitespace() {
+            if let Some((lx, ly)) = try_parse_point(tok) {
+                let px = lx * fx;
+                let py = ly * fy;
+                let rx = px * cos_a - py * sin_a;
+                let ry = px * sin_a + py * cos_a;
+                let jx = if jitter > 0.0 {
+                    (rng.next_f32() - 0.5) * 2.0 * jitter
+                } else {
+                    0.0
+                };
+                let jy = if jitter > 0.0 {
+                    (rng.next_f32() - 0.5) * 2.0 * jitter
+                } else {
+                    0.0
+                };
+                out_tokens.push(format!("{:.2},{:.2}", tx + rx + jx, ty + ry + jy));
+            } else if let Some(val) = tok.strip_prefix("w=")
+                && let Ok(w) = val.parse::<f32>()
+            {
+                out_tokens.push(format!("w={:.2}", (w * avg_scale).clamp(0.5, 300.0)));
+            } else if let Some(val) = tok.strip_prefix("ow=")
+                && let Ok(ow) = val.parse::<f32>()
+            {
+                out_tokens.push(format!("ow={:.2}", (ow * avg_scale).clamp(0.8, 40.0)));
+            } else if let Some(val) = tok.strip_prefix("r=")
+                && let Ok(r) = val.parse::<f32>()
+            {
+                out_tokens.push(format!("r={:.2}", (r * avg_scale).max(0.4)));
+            } else {
+                out_tokens.push(tok.to_string());
+            }
+        }
+        expanded_lines.push(out_tokens.join(" "));
+    }
+
+    let expanded = expanded_lines.join("\n");
+    compile_dsl_inner(
+        &expanded, space, &mut local, salt, strokes, directives, bounds, undo_steps, redo_steps,
+        depth,
+    )
 }

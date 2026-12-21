@@ -53,14 +53,14 @@ pub mod server;
 pub mod session;
 
 pub use dsl::{
-    BrushState, CompiledBatch, GRID_WIDTH, GridBounds, GridSpace, LayerDirective, LayeredStroke,
-    compile_dsl, parse_hex_color,
+    BrushState, ClipRegion, CompiledBatch, GRID_WIDTH, GridBounds, GridSpace, LayerDirective,
+    LayeredStroke, compile_dsl, parse_hex_color,
 };
 pub use error::{Error, Result};
 pub use journal::{Journal, JournalEntry, SessionMeta};
 pub use mcp::{McpHandler, run_mcp_stdio};
 pub use render::{
-    DEFAULT_CROP_MAX_DIM, DEFAULT_FULL_MAX_DIM, RenderedFrame, StudioRenderer, ViewMode,
+    DEFAULT_CROP_MAX_DIM, DEFAULT_FULL_MAX_DIM, RenderedFrame, SheetTile, StudioRenderer, ViewMode,
     ViewOptions, ViewOutput,
 };
 pub use server::{

@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
 use crate::error::Result;
-use crate::render::{DEFAULT_CROP_MAX_DIM, DEFAULT_FULL_MAX_DIM, ViewMode, ViewOptions};
+use crate::render::{DEFAULT_CROP_MAX_DIM, DEFAULT_FULL_MAX_DIM, SheetTile, ViewMode, ViewOptions};
 use crate::server::{LiveEvent, StudioState};
 
 /// Stateful MCP JSON-RPC handler bound to a live [`StudioState`].
@@ -149,24 +149,39 @@ impl McpHandler {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let diff = args.get("diff").and_then(Value::as_bool).unwrap_or(false);
+                let sheet = args.get("sheet").and_then(Value::as_str);
 
                 let session = self.state.session.lock().await;
                 let mut renderer = self.state.renderer.lock().await;
-                let rendered = renderer
-                    .render_view(
-                        &session,
-                        &ViewOptions {
-                            mode,
+                let rendered = if let Some(spec) = sheet {
+                    let tiles = SheetTile::parse_spec(spec).map_err(|e| e.to_string())?;
+                    renderer
+                        .render_contact_sheet(
+                            &session,
+                            &tiles,
                             max_dim,
                             grid,
                             rev,
-                            layer,
-                            compare,
-                            grayscale,
-                            diff,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
+                            layer.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())?
+                } else {
+                    renderer
+                        .render_view(
+                            &session,
+                            &ViewOptions {
+                                mode,
+                                max_dim,
+                                grid,
+                                rev,
+                                layer,
+                                compare,
+                                grayscale,
+                                diff,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?
+                };
                 let mae_suffix = rendered
                     .luma_mae
                     .map(|m| format!(" luma_mae={m:.2}"))
@@ -304,7 +319,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "studio_paint",
-            "description": "Execute compact painting DSL strokes (0..1000 top-left grid: use, layer, s, l, dot, arc, glaze, oval, grad, poly, blob, hatch) on the live native reMarkable canvas. Returns a 1-line receipt by default; set view='auto'|'full'|'crop:x,y,w,h' to attach a compact PNG.",
+            "description": "Execute compact painting DSL strokes (0..1000 top-left grid: use, layer, clip, unclip, stamp def/stamp, s, l, dot, arc, glaze, oval, grad, poly, blob, hatch, ribbon, striate) on the live native reMarkable canvas. Returns a 1-line receipt by default; set view='auto'|'full'|'crop:x,y,w,h' to attach a compact PNG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -329,7 +344,8 @@ fn tool_definitions() -> Value {
                     "layer": { "type": "string" },
                     "compare": { "type": "string", "description": "Optional reference image path rendered side-by-side with matching coordinates." },
                     "grayscale": { "type": "boolean", "description": "Desaturate the reference panel for monochrome value studies." },
-                    "diff": { "type": "boolean", "description": "Append a 3rd signed luminance-error heatmap panel (blue = too bright, red = too dark)." }
+                    "diff": { "type": "boolean", "description": "Append a 3rd signed luminance-error heatmap panel (blue = too bright, red = too dark)." },
+                    "sheet": { "type": "string", "description": "Optional semicolon-separated contact sheet spec (e.g. 'full;crest:180,40,380,320;fuji:500,360,260,210')." }
                 }
             }
         },

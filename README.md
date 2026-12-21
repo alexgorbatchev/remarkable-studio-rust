@@ -62,18 +62,22 @@ Commands are separated by newlines or `;`. Lines starting with `# ` or text afte
 
 | Command | Syntax | Description |
 | :--- | :--- | :--- |
-| `use` | `use [tool] [#hex\|name] [w=<n>] [t=<0..1>] [p=<0..1>] [layer=<name>]` | Updates sticky brush state for subsequent commands. |
+| `use` | `use [tool] [#hex\|name] [w=<n>] [t=<0..1>] [p=<0..1>] [tol=<0..12>] [max_pts=<n>] [layer=<name>]` | Updates sticky brush state, simplification tolerance, and optional point cap. |
 | `layer` | `layer <name> [show\|hide\|clear\|top\|bottom]` | Selects or manages named layers. |
-| `s` / `spline` | `s [overrides] x1,y1 x2,y2 [x3,y3 ...]` | Smooth Catmull-Rom curved brushstroke. |
+| `clip` / `unclip` | `clip x1,y1 x2,y2 \| clip poly x1,y1 ... \| clip off \| unclip` | Clips all subsequent strokes cleanly to a rectangle or arbitrary polygon before export. |
+| `stamp` | `stamp def <name> ... end` / `stamp <name> x,y [scale=<n>] [sx=<n>] [sy=<n>] [rot=<deg>] [flipx] [flipy] [jitter=<n>] [seed=<n>]` | Defines and instantiates reusable multi-stroke organic stamps with affine transform and seeded variation. |
+| `s` / `spline` | `s [overrides] x1,y1 x2,y2 [x3,y3 ...]` | Smooth Catmull-Rom curved brushstroke (miniature marks preserve viable dab geometry). |
 | `l` / `line` | `l [overrides] x1,y1 x2,y2 [...]` | Crisp straight polyline stroke. |
 | `dot` / `dab` | `dot [overrides] x,y [r=<n>]` | Short expressive dab (pupils, catchlights, stars). |
 | `arc` | `arc [overrides] cx,cy r start_deg,end_deg` | Circular arc stroke. |
 | `glaze` / `air` | `glaze [overrides] x1,y1 x2,y2 [...]` | 3-pass coaxial Gaussian-feathered soft brush for smooth sfumato blending. |
-| `grad` / `wash` | `grad [overrides] x1,y1 x2,y2 #c1 #c2 [angle=<deg>] [rows=<n>]` | Seamless multi-stroke painterly gradient wash. |
+| `grad` / `wash` | `grad [overrides] x1,y1 x2,y2 #c1 #c2 [angle=<deg>] [rows=<n>]` | Seamless multi-stroke painterly gradient wash with adaptive straight-line simplification. |
 | `oval` / `sfumato` | `oval [overrides] cx,cy rx,ry [#outer] [#inner] [rot=<deg>] [soft=<0..1>]` | Seamless 3D-lit feathered painterly oval form. |
 | `poly` / `fill` | `poly [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>]` | Seamless painterly polygon fill (solid or 2-color gradient). |
 | `blob` / `shape` | `blob [overrides] x1,y1 x2,y2 x3,y3 ... [#c2] [angle=<deg>] [outline=#hex] [ow=<n>]` | Smooth closed Catmull-Rom organic shape fill with optional crisp calligraphy ink outline. |
 | `hatch` / `shade` | `hatch [overrides] x1,y1 x2,y2 x3,y3 ... [spacing=<n>] [angle=<deg>] [cross=<deg>]` | Clipped directional or cross-hatched graphite/charcoal/ink tonal shading. |
+| `ribbon` / `band` | `ribbon [overrides] x1,y1 ... \| x1',y1' ... [#c2] [rows=<n>] [outline=#hex] [ow=<n>]` | Variable-width tapered gradient band smoothly interpolated between two Catmull-Rom guide splines. |
+| `striate` / `flow` | `striate [overrides] x1,y1 ... \| x1',y1' ... [#c2] [count=<n>] [spacing=<n>] [w0=<n>] [w1=<n>]` | Parallel curved flow/striation strokes interpolated between two guide splines with color ramp and width taper. |
 | `undo` / `redo` | `undo [n]` / `redo [n]` | Rolls back or re-applies `n` revisions. |
 
 Supported tools: `paintbrush` (`brush`/`pb`), `calligraphy` (`cal`), `pencil` (`pen`), `mechanical-pencil` (`mech`), `fineliner` (`fine`), `ballpoint` (`ball`), `marker`, `highlighter` (`hi`), `shader` (`sh`), `eraser` (`er`).
@@ -86,7 +90,7 @@ Global option: `--session <dir>` (`-s`, default `.remarkable-studio`).
 | :--- | :--- | :--- |
 | `serve` | `--profile`, `--orientation`, `--title`, `--port` | Runs the live local web viewer and REST/WebSocket API. |
 | `paint` | `--dsl`, `--file`, `--view none\|full\|auto\|crop:x,y,w,h`, `--grid`, `--max-dim`, `--out` | Applies a DSL batch to the live server or offline journal. |
-| `view` | `--mode`, `--grid`, `--max-dim`, `--rev`, `--layer`, `--compare`, `--grayscale`, `--diff`, `--output` | Renders a full, cropped, timelapse, or sight-size gridded reference comparison PNG (with optional luminance-error heatmap). |
+| `view` | `--mode`, `--grid`, `--max-dim`, `--rev`, `--layer`, `--compare`, `--grayscale`, `--diff`, `--sheet`, `--output` | Renders a full, cropped, timelapse, sight-size comparison, or multi-crop contact sheet PNG. |
 | `sample` | `x,y ...` | Eyedropper returning live composited `#rrggbb` colors. |
 | `undo` / `redo` | `[count]` | Steps backward or forward through the journal timeline. |
 | `export` | `--output`, `--rev` | Writes a valid native v6 `.rm` file. |
