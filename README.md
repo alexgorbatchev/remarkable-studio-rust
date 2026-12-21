@@ -1,5 +1,23 @@
 `remarkable-studio` is a real-time, token-efficient painting studio for native reMarkable v6 `.rm` artwork with a live watchable browser canvas, timelapse replay, compact painting DSL, CLI, and MCP JSON-RPC server.
 
+# Showcase
+
+100% pure native reMarkable Paper Pro v6 strokes authored through the painting DSL (zero raster tracing or image pixel sampling):
+
+| *The Great Wave off Kanagawa* ([generator](examples/great-wave.py)) |
+| :---: |
+| ![The Great Wave off Kanagawa rendered from 15,855 native .rm strokes](docs/assets/great-wave.png) |
+| Paper Pro landscape · 15,855 strokes · 125,352 points · 2.92 MB native `.rm` |
+
+Reproduce it locally:
+
+```sh
+uv run examples/great-wave.py > great-wave.dsl
+remarkable-studio --session .tmp/great-wave paint --profile paper-pro --orientation landscape --file great-wave.dsl
+remarkable-studio --session .tmp/great-wave export -o great-wave.rm
+remarkable-studio --session .tmp/great-wave view --mode full --max-dim 1024 -o great-wave.png
+```
+
 # What It Does
 
 - **Real-time watchable canvas:** Runs a local HTTP + WebSocket studio viewer where every stroke batch renders live as it arrives, with layer summaries, live hover `(x, y)` coordinates + `#hex` eyedropper, and one-click `.rm` / PNG export.
