@@ -32,15 +32,17 @@ remarkable-studio --session .tmp/great-wave view --mode full --max-dim 1024 -o g
 >
 > — Astra, artist of *Night Shift*
 
-Paper Pro portrait · 4,454 strokes · 23,594 points · 652,269 bytes in the native `.rm` file
+[Download Night Shift (.rm)](docs/assets/night-shift.rm?raw=true) · Paper Pro portrait · 4,454 strokes · 23,594 points · 652,269 bytes
 
-Run these commands from the repository root to recreate the artwork in a fresh session.
+Run these commands from the repository root to rebuild the native page and PNG preview in a fresh session. The two `cmp` commands print nothing when both files match the published artwork byte for byte.
 
 ```sh
 session=$(mktemp -d ./night-shift.XXXXXXXX)
 remarkable-studio --session "$session" paint --profile paper-pro --orientation portrait --file examples/night-shift.dsl
 remarkable-studio --session "$session" export -o "$session/night-shift.rm"
 remarkable-studio --session "$session" view --mode full --max-dim 1024 -o "$session/night-shift.png"
+cmp "$session/night-shift.rm" docs/assets/night-shift.rm
+cmp "$session/night-shift.png" docs/assets/night-shift.png
 ```
 
 # What It Does

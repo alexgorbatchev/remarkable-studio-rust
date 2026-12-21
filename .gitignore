@@ -1,6 +1,7 @@
 /target/
 /.tmp/
 *.rm
+!/docs/assets/night-shift.rm
 *.png
 !docs/assets/*.png
 *.jsonl
