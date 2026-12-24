@@ -45,8 +45,18 @@ lint:
 coverage:
     cargo llvm-cov --all-targets --locked --fail-under-lines 90
 
+# Photograph the glossary's entries again, all or by code (needs ffmpeg and Playwright's Chromium)
+glossary *args:
+    cargo build --release --locked
+    npm ci --prefix glossary --no-audit --no-fund
+    node glossary/refresh.mjs {{ args }}
+
+# Check that glossary entries, captures, source paths, and media agree
+glossary-check:
+    node glossary/refresh.mjs --offline
+
 # Validate without modifying files
-check: fmt-check lint test coverage
+check: fmt-check glossary-check lint test coverage
 
 # Remove ignored, reinstallable outputs and expired scratch files
 clean:

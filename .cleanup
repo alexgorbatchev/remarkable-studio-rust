@@ -1,2 +1,3 @@
 [clean]
 	path = target/
+	path = glossary/node_modules/

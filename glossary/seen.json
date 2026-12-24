@@ -1,0 +1,95 @@
+{
+  "C01": {
+    "src/viewer.html#.stage {": "481b564e5091",
+    "src/viewer.html##canvasImg {": "020c2a68b4d7",
+    "src/viewer.html#function loadFrame": "97e15de2a1cc"
+  },
+  "C02": {
+    "src/viewer.html#.stage {": "481b564e5091",
+    "src/viewer.html##canvasImg {": "020c2a68b4d7",
+    "src/session.rs#fn from_meta": "3fcd31001818"
+  },
+  "C03": {
+    "src/viewer.html#gridBtn.addEventListener": "072e78589977",
+    "src/viewer.html#button.active {": "6e755ec6c972",
+    "src/render.rs#fn draw_grid_overlay": "9706ccc485f2"
+  },
+  "C04": {
+    "src/viewer.html#.hud {": "ebc4da5e1324",
+    "src/viewer.html#<div class=\"hud\">": "fa5b82ca8da7",
+    "src/viewer.html#img.addEventListener(\"mousemove\"": "9beb899e6fa9"
+  },
+  "S01": {
+    "src/viewer.html#aside {": "9d02e5dcb6aa",
+    "src/viewer.html#<aside>": "609daa77ae8a"
+  },
+  "S02": {
+    "src/viewer.html#.layer-row {": "10d0aa2185f8",
+    "src/viewer.html#layersEl.innerHTML": "34e3033faeac"
+  },
+  "S03": {
+    "src/viewer.html#.layer-row.active {": "d8711b3c9704",
+    "src/viewer.html#layersEl.innerHTML": "34e3033faeac"
+  },
+  "S04": {
+    "src/viewer.html#layersEl.innerHTML": "34e3033faeac"
+  },
+  "S05": {
+    "src/viewer.html#.dsl-log {": "86066ebfbc42",
+    "src/viewer.html#function loadFrame": "97e15de2a1cc"
+  },
+  "T01": {
+    "src/viewer.html#footer {": "487650aa279b",
+    "src/viewer.html#<footer>": "f5b0d2b21fa4"
+  },
+  "T02": {
+    "src/viewer.html#input[type=\"range\"] {": "fe2b56139cdf",
+    "src/viewer.html#scrubber.addEventListener": "835ebaf5554e"
+  },
+  "T03": {
+    "src/viewer.html#function startPlay": "430a05315011",
+    "src/viewer.html#function stopPlay": "b5a4580e5b9e"
+  },
+  "T04": {
+    "src/viewer.html#speedBtn.addEventListener": "423c00e9d5ae",
+    "src/viewer.html#const speeds =": "c92ce26f0aaf"
+  },
+  "T05": {
+    "src/viewer.html#.rev-label {": "a425343495ec",
+    "src/viewer.html#function loadFrame": "97e15de2a1cc"
+  },
+  "T06": {
+    "src/viewer.html#function startPlay": "430a05315011",
+    "src/viewer.html#function loadFrame": "97e15de2a1cc"
+  },
+  "W01": {
+    "src/viewer.html#body {": "ad6ae5c148af"
+  },
+  "W02": {
+    "src/viewer.html#header {": "8851bbb64086",
+    "src/viewer.html#<header>": "31032a0ef29c"
+  },
+  "W03": {
+    "src/viewer.html#.dot {": "eda244a576b4",
+    "src/viewer.html#function connectWs": "c525a8bad0af"
+  },
+  "W04": {
+    "src/viewer.html#.dot.offline {": "6d70eeef5d1a",
+    "src/viewer.html#function connectWs": "c525a8bad0af"
+  },
+  "W05": {
+    "src/viewer.html#.meta {": "2d8ea2d02e75",
+    "src/viewer.html#<div class=\"meta\">": "e4c6672de3de",
+    "src/viewer.html#async function refreshStatus": "89b08580650a"
+  },
+  "W06": {
+    "src/viewer.html#.actions {": "56e25ad5d77a",
+    "src/viewer.html#<div class=\"actions\">": "6f78accf4ada"
+  },
+  "shared": {
+    "src/viewer.html#:root {": "bd034bf5f6e8",
+    "src/viewer.html#body {": "ad6ae5c148af",
+    "src/viewer.html#button, a.btn {": "d48ad614a4e6",
+    "glossary/demo.mjs": "22a2ce6bea9c"
+  }
+}

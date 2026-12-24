@@ -13,5 +13,11 @@ port = "auto"
 primary = true
 health.http = "/api/status"
 
+[services.glossary]
+serve = "glossary/site"
+host = "remarkable-studio-glossary"
+port = "auto"
+alwaysStart = true
+
 [devtools]
 idleTimeout = "0s"
