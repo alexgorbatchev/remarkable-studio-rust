@@ -239,7 +239,7 @@ impl McpHandler {
                 let session = self.state.session.lock().await;
                 let mut renderer = self.state.renderer.lock().await;
                 let hex = renderer
-                    .sample_hex(&session, x, y)
+                    .sample_hex(&session, session.rev(), x, y)
                     .map_err(|e| e.to_string())?;
                 Ok(json!({
                     "content": [{ "type": "text", "text": format!("{x:.0},{y:.0} {hex}") }]

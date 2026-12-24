@@ -242,8 +242,12 @@ fn session_journal_roundtrip_undo_redo_and_timelapse_render_and_eyedropper() {
     );
 
     // Eyedropper should see reddish pigment at (500, 600) and bluish pigment at (100, 100).
-    let center_hex = renderer.sample_hex(&reopened, 500.0, 600.0).unwrap();
-    let corner_hex = renderer.sample_hex(&reopened, 100.0, 100.0).unwrap();
+    let center_hex = renderer
+        .sample_hex(&reopened, reopened.rev(), 500.0, 600.0)
+        .unwrap();
+    let corner_hex = renderer
+        .sample_hex(&reopened, reopened.rev(), 100.0, 100.0)
+        .unwrap();
     assert_ne!(center_hex, corner_hex);
     let r_center = u8::from_str_radix(&center_hex[1..3], 16).unwrap();
     let b_corner = u8::from_str_radix(&corner_hex[5..7], 16).unwrap();
@@ -335,6 +339,23 @@ async fn live_server_http_websocket_and_remote_cli_roundtrip() {
         .await
         .unwrap();
     assert!(sample["hex"].as_str().unwrap().starts_with('#'));
+
+    // A sample can name the revision on screen, which during a replay is not the newest.
+    let blank: serde_json::Value = client
+        .get(format!("{url}/api/sample?x=500&y=260&rev=0"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(blank["hex"], sample["hex"]);
+    let missing = client
+        .get(format!("{url}/api/sample?x=500&y=260&rev=9"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::BAD_REQUEST);
 
     let png = client
         .get(format!(

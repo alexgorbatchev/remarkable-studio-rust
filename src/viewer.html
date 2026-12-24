@@ -46,6 +46,7 @@
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 5px 10px;
+    font-family: inherit;
     font-size: 12px;
     cursor: pointer;
     text-decoration: none;
@@ -231,6 +232,10 @@
     else if (rev === 0) dslBox.textContent = "(blank canvas)";
   }
 
+  function escapeHtml(text) {
+    return text.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+  }
+
   async function refreshStatus(followLive = true) {
     const [st, hist] = await Promise.all([
       fetch("/api/status").then(r => r.json()),
@@ -246,7 +251,7 @@
     scrubber.max = String(maxRev);
     layersEl.innerHTML = st.layers.slice().reverse().map(l => `
       <div class="layer-row ${l.name === st.active_layer ? "active" : ""}">
-        <span>${l.visible ? "●" : "○"} ${l.name}</span>
+        <span>${l.visible ? "●" : "○"} ${escapeHtml(l.name)}</span>
         <span style="color:var(--muted)">${l.strokes}</span>
       </div>
     `).join("");
@@ -301,7 +306,7 @@
       sampleTimer = setTimeout(async () => {
         sampleTimer = null;
         try {
-          const res = await fetch(`/api/sample?x=${gx}&y=${gy}`).then(r => r.json());
+          const res = await fetch(`/api/sample?x=${gx}&y=${gy}&rev=${currentRev}`).then(r => r.json());
           if (res.hex) {
             hoverSwatch.style.background = res.hex;
             hoverCoords.textContent = `x=${gx} y=${gy} ${res.hex}`;
@@ -314,7 +319,11 @@
   function connectWs() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
-    ws.onopen = () => liveDot.classList.remove("offline");
+    ws.onopen = () => {
+      // Batches painted while the connection was lost sent no message here.
+      if (liveDot.classList.contains("offline")) refreshStatus(true);
+      liveDot.classList.remove("offline");
+    };
     ws.onclose = () => {
       liveDot.classList.add("offline");
       setTimeout(connectWs, 1200);

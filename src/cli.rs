@@ -371,7 +371,7 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
                 let y: f32 = ys
                     .parse()
                     .map_err(|_| Error::InvalidArgument(format!("invalid y '{ys}'")))?;
-                let hex = renderer.sample_hex(&session, x, y)?;
+                let hex = renderer.sample_hex(&session, session.rev(), x, y)?;
                 lines.push(format!("{x:.0},{y:.0} {hex}"));
             }
             Ok(lines.join("\n"))

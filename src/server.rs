@@ -134,6 +134,8 @@ pub struct RenderQuery {
 pub struct SampleQuery {
     pub x: f32,
     pub y: f32,
+    /// Revision to sample. Defaults to the newest.
+    pub rev: Option<usize>,
 }
 
 /// Response body for `GET /api/sample`.
@@ -356,8 +358,8 @@ async fn sample_handler(
     let session = state.session.lock().await;
     let mut renderer = state.renderer.lock().await;
     let hex = renderer
-        .sample_hex(&session, q.x, q.y)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .sample_hex(&session, q.rev.unwrap_or(session.rev()), q.x, q.y)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(SampleResponse {
         x: q.x,
         y: q.y,

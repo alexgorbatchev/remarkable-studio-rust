@@ -384,9 +384,14 @@ impl StudioRenderer {
         })
     }
 
-    /// Samples the live composited `#rrggbb` hex color at grid coordinate `(gx, gy)`.
-    pub fn sample_hex(&mut self, session: &StudioSession, gx: f32, gy: f32) -> Result<String> {
-        let rev = session.rev();
+    /// Samples the composited `#rrggbb` hex color of revision `rev` at grid coordinate `(gx, gy)`.
+    pub fn sample_hex(
+        &mut self,
+        session: &StudioSession,
+        rev: usize,
+        gx: f32,
+        gy: f32,
+    ) -> Result<String> {
         let space = session.space();
         let sample_dim = 512u32;
         let key = (rev, sample_dim, String::new());
