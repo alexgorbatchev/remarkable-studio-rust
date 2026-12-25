@@ -13,14 +13,14 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-png = "0.17"
-remarkable-ink = { git = "https://github.com/alexgorbatchev/remarkable-ink-rust.git", rev = "a7c312e62ad8fb80cde997f22e8da01c42c25829" }
-remarkable-render = { git = "https://github.com/alexgorbatchev/remarkable-render-rust.git", rev = "5a808aaf4b3a3a97bcaad92b70f54d81901dc39e", default-features = false }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+png = "0.18"
+remarkable-ink = { git = "https://github.com/alexgorbatchev/remarkable-ink-rust.git", rev = "eb2fe424b1fb0e38c4d300e23c70e3228cee6db6" }
+remarkable-render = { git = "https://github.com/alexgorbatchev/remarkable-render-rust.git", rev = "43734a3a94e31e3ad6d6798967ce7107d9e60529", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rmscene = { git = "https://github.com/alexgorbatchev/rmscene-rust.git", rev = "b242edd3bd998d3e09896f9e0afe8fcc0cb38677" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,7 +29,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 
 [dev-dependencies]
 tempfile = "3"
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.30"
 
 [lints.rust]
 unsafe_code = "forbid"
